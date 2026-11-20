@@ -1,0 +1,5 @@
+---
+- name: Restart isp-probe-grafana
+  ansible.builtin.command: docker-compose up -d --force-recreate
+  args:
+    chdir: "{{ isp_probe_grafana_install_path }}"

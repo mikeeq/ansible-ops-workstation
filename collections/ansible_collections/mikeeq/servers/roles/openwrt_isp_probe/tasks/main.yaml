@@ -1,0 +1,132 @@
+---
+# Lightweight ISP quality probe for OpenWrt (built for Xiaomi AX3200 RB01:
+# 256 MB RAM, ~80 MB free flash, no USB). Runs VictoriaMetrics (single static
+# binary with built-in vmui dashboards) + an ash collector + Ookla speedtest.
+
+- name: Map router architecture to release asset names
+  ansible.builtin.set_fact:
+    openwrt_isp_probe_vm_arch: "{{ {'aarch64': 'arm64', 'x86_64': 'amd64'}[ansible_facts['architecture']] }}"
+    openwrt_isp_probe_st_arch: "{{ ansible_facts['architecture'] }}"
+
+- name: Install packages
+  community.general.apk:
+    name: "{{ openwrt_isp_probe_packages }}"
+    state: present
+    update_cache: true
+
+- name: Import binaries.yaml
+  ansible.builtin.import_tasks: binaries.yaml
+
+- name: Ensure config and data dirs exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - /etc/isp-probe/dashboards
+    - "{{ openwrt_isp_probe_data_dir }}"
+    - "{{ openwrt_isp_probe_data_dir }}/speedtest"
+    - "{{ openwrt_isp_probe_data_dir }}/reports"
+
+- name: Deploy collector and hotplug scripts
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0755"
+  loop:
+    - { src: isp-probe, dest: /usr/bin/isp-probe }
+    - { src: isp-probe-complaint, dest: /usr/bin/isp-probe-complaint }
+    - { src: hotplug-ntp, dest: /etc/hotplug.d/ntp/90-isp-probe }
+    - { src: hotplug-iface, dest: /etc/hotplug.d/iface/90-isp-probe }
+  notify: Restart isp-probe
+
+- name: Deploy vmui dashboard
+  ansible.builtin.copy:
+    src: dashboard-vmui.json
+    dest: /etc/isp-probe/dashboards/isp-probe.json
+    mode: "0644"
+
+- name: Deploy collector config
+  ansible.builtin.template:
+    src: isp-probe.conf.j2
+    dest: /etc/isp-probe.conf
+    mode: "0644"
+  notify: Restart isp-probe
+
+- name: Deploy complaint generator config (may contain personal data)
+  ansible.builtin.template:
+    src: isp-probe-customer.conf.j2
+    dest: /etc/isp-probe-customer.conf
+    mode: "0600"
+  no_log: true
+
+- name: Deploy VictoriaMetrics init script
+  ansible.builtin.template:
+    src: victoria-metrics.init.j2
+    dest: /etc/init.d/victoria-metrics
+    mode: "0755"
+  notify: Restart victoria-metrics
+
+- name: Deploy isp-probe init script
+  ansible.builtin.template:
+    src: isp-probe.init.j2
+    dest: /etc/init.d/isp-probe
+    mode: "0755"
+  notify: Restart isp-probe
+
+- name: Deploy LAN traffic counters (fw4 include)
+  ansible.builtin.template:
+    src: isp-probe.nft.j2
+    dest: /etc/nftables.d/90-isp-probe.nft
+    mode: "0644"
+  notify: Reload fw4
+
+- name: Import system.yaml
+  ansible.builtin.import_tasks: system.yaml
+
+- name: Enable and start services
+  community.general.openwrt_init:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - sysntpd
+    - victoria-metrics
+    - isp-probe
+
+- name: Flush handlers
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for VictoriaMetrics
+  ansible.builtin.command: "curl -sf http://127.0.0.1:{{ openwrt_isp_probe_vm_listen.split(':') | last }}/health"
+  register: openwrt_isp_probe_vm_health
+  until: openwrt_isp_probe_vm_health.rc == 0
+  retries: 15
+  delay: 2
+  changed_when: false
+
+- name: Schedule complaint reports
+  ansible.builtin.lineinfile:
+    path: /etc/crontabs/root
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    create: true
+    mode: "0600"
+  loop:
+    - { regexp: "isp-probe-complaint$|isp-probe-complaint >", line: "10 6 * * * nice -n 10 /usr/bin/isp-probe-complaint >/dev/null 2>&1" }
+    - { regexp: "isp-probe-complaint --previous-month", line: "20 6 1 * * nice -n 10 /usr/bin/isp-probe-complaint --previous-month >/dev/null 2>&1" }
+  notify: Restart cron
+
+- name: Enable cron
+  community.general.openwrt_init:
+    name: cron
+    enabled: true
+    state: started
+
+- name: Generate the current month report
+  ansible.builtin.command: /usr/bin/isp-probe-complaint
+  changed_when: false
+
+- name: Import lan.yaml
+  ansible.builtin.import_tasks: lan.yaml
+  when: openwrt_isp_probe_lan_ipaddr | length > 0

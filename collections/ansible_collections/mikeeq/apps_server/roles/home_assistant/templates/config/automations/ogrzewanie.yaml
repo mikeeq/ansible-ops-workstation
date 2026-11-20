@@ -553,13 +553,14 @@
       "Parter 4–6 – salon (dol1)": switch.sonoff_4chpror3_ogrzewanie_dol1_salon
       "Parter 7 – kuchnia (dol1)": switch.sonoff_4chpror3_ogrzewanie_dol1_kuchnia
       "Parter 8 – korytarz (dol2)": switch.sonoff_4chpror3_ogrzewanie_dol2_korytarz
-      "Piętro 1–3 – pokój Julia (gora1)": switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_julia
+      "Piętro 1 – serwerownia (gora2)": switch.sonoff_4chpror3_ogrzewanie_gora2_serwerownia
+      "Piętro 2–3 – pokój Julia (gora1)": switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_julia
       "Piętro 4 – garderoba (gora1)": switch.sonoff_4chpror3_ogrzewanie_gora1_garderoba
       "Piętro 5–6 – sypialnia (gora1)": switch.sonoff_4chpror3_ogrzewanie_gora1_sypialnia
-      "Piętro 7–9 – biuro Miki (gora1)": switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_nad_garazem
+      "Piętro 7 – korytarz (gora2)": switch.sonoff_4chpror3_ogrzewanie_gora2_korytarz
+      "Piętro 8–9 – biuro Miki (gora1)": switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_nad_garazem
       "Piętro 10 – łazienka (gora2)": switch.sonoff_4chpror3_ogrzewanie_gora2_lazienka
-      "Piętro 11 – pokój Timi (gora2)": switch.sonoff_4chpror3_ogrzewanie_gora2_pokoj_timi
-      "Piętro 12 – korytarz (gora2)": switch.sonoff_4chpror3_ogrzewanie_gora2_korytarz
+      "Piętro 11–12 – pokój Timi (gora2)": switch.sonoff_4chpror3_ogrzewanie_gora2_pokoj_timi
 {% raw %}
     wybor: "{{ states('input_select.ogrzewanie_serwis') }}"
     otwarte: >-
@@ -746,3 +747,104 @@
 {% endfor %}
               data:
                 hvac_mode: heat
+
+# Dashboard button "Nastawy domyślne" (automation.trigger): every thermostat back to target_temp from the role vars.
+# While the sun setback is on, the west rooms get default - 1 K, so the sunset restore lands on the default.
+- id: ogrzewanie_nastawy_domyslne
+  alias: ogrzewanie_nastawy_domyslne
+  description: "Przycisk na dashboardzie: nastawy wszystkich termostatów wracają do domyślnych z repo (przy obniżce za słońce pokoje zachodnie −1 K)"
+  mode: single
+  triggers:
+    - trigger: event
+      event_type: ogrzewanie_nastawy_domyslne
+  variables:
+    nastawy:
+{% for i in home_assistant_config.climate if i.target_temp is defined %}
+      - entity_id: climate.{{ i.name }}
+        temp: {{ i.target_temp }}
+{% endfor %}
+    # Same rooms and step as ogrzewanie_slonce
+    pokoje_slonce:
+      - climate.pokoj_julia
+      - climate.pokoj_timi
+      - climate.salon
+      - climate.sypialnia_dol
+    obnizenie: 1.0
+  actions:
+{% raw %}
+    - repeat:
+        for_each: "{{ nastawy }}"
+        sequence:
+          - action: climate.set_temperature
+            target:
+              entity_id: "{{ repeat.item.entity_id }}"
+            data:
+              temperature: >-
+                {{ (repeat.item.temp - (obnizenie if is_state('input_boolean.ogrzewanie_slonce', 'on')
+                and repeat.item.entity_id in pokoje_slonce else 0)) | round(1) }}
+{% endraw %}
+
+# Dashboard buttons: every thermostat to one setpoint. The sun setback flag is cleared, otherwise the sunset restore
+# would add 1 K on top (24 + 1 is above max_temp).
+{% for tryb, opis in [('grzanie', 'wszystkie termostaty na grzanie'), ('chlodzenie', 'wszystkie termostaty na chłodzenie')] %}
+- id: ogrzewanie_nastawy_{{ tryb }}
+  alias: ogrzewanie_nastawy_{{ tryb }}
+  description: "Przycisk na dashboardzie: {{ opis }} ({{ home_assistant_config.climate_presets[tryb] }} °C)"
+  mode: single
+  triggers:
+    - trigger: event
+      event_type: ogrzewanie_nastawy_{{ tryb }}
+  actions:
+    - action: input_boolean.turn_off
+      target:
+        entity_id: input_boolean.ogrzewanie_slonce
+    - action: climate.set_temperature
+      target:
+        entity_id:
+{% for i in home_assistant_config.climate %}
+          - climate.{{ i.name }}
+{% endfor %}
+      data:
+        temperature: {{ home_assistant_config.climate_presets[tryb] }}
+{% endfor %}
+
+# Away mode (dashboard switch input_boolean.ogrzewanie_wyjazd): every zone to the away setpoint, the defaults come back
+# when it is switched off. Restart-safe: the thermostats remember their setpoints.
+- id: ogrzewanie_wyjazd
+  alias: ogrzewanie_wyjazd
+  description: "Wyjazd: wszystkie termostaty na {{ home_assistant_config.climate_presets.wyjazd }} °C, po wyłączeniu nastawy domyślne"
+  mode: queued
+  max: 3
+  triggers:
+    - trigger: state
+      entity_id: input_boolean.ogrzewanie_wyjazd
+      from: "off"
+      to: "on"
+      id: wyjazd
+    - trigger: state
+      entity_id: input_boolean.ogrzewanie_wyjazd
+      from: "on"
+      to: "off"
+      id: powrot
+  actions:
+    - choose:
+        - conditions:
+            - condition: trigger
+              id: wyjazd
+          sequence:
+            - action: input_boolean.turn_off
+              target:
+                entity_id: input_boolean.ogrzewanie_slonce
+            - action: climate.set_temperature
+              target:
+                entity_id:
+{% for i in home_assistant_config.climate %}
+                  - climate.{{ i.name }}
+{% endfor %}
+              data:
+                temperature: {{ home_assistant_config.climate_presets.wyjazd }}
+        - conditions:
+            - condition: trigger
+              id: powrot
+          sequence:
+            - event: ogrzewanie_nastawy_domyslne

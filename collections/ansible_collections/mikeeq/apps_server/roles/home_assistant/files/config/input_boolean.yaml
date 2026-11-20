@@ -19,6 +19,11 @@ ogrzewanie_serwis_cieplo:
   name: Ogrzewanie - serwis stałe ciepło
   icon: mdi:fire
 
+# Away mode (automation ogrzewanie_wyjazd): on = every zone at the away setpoint, off = default setpoints
+ogrzewanie_wyjazd:
+  name: Ogrzewanie - wyjazd
+  icon: mdi:home-export-outline
+
 # Solar EV charging (automations/tesla_slonce.yaml): master switch and "charging was started by the automation" flag
 tesla_slonce:
   name: Tesla - ładowanie ze słońca

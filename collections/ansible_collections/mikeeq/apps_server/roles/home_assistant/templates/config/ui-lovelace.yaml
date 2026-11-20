@@ -3,7 +3,8 @@
 {%- set room_labels = {
   'przedpokoj': 'Korytarz', 'lazienka_dol': 'Łazienka dół', 'salon': 'Salon', 'kuchnia': 'Kuchnia',
   'sypialnia_dol': 'Sypialnia dół', 'pokoj_julia': 'Pokój Julia', 'sypialnia_gora': 'Sypialnia',
-  'garderoba': 'Garderoba', 'biuro_miki': 'Biuro Miki', 'lazienka_gora': 'Łazienka góra', 'pokoj_timi': 'Pokój Timi'
+  'garderoba': 'Garderoba', 'korytarz_gora': 'Korytarz góra', 'biuro_miki': 'Biuro Miki', 'lazienka_gora': 'Łazienka góra', 'pokoj_timi': 'Pokój Timi',
+  'serwerownia': 'Serwerownia'
 } -%}
 {%- set floor_dol = ['przedpokoj', 'lazienka_dol', 'salon', 'kuchnia', 'sypialnia_dol'] -%}
 {%- set hide_unavailable = '[{condition: state, entity: ENTITY, state_not: unavailable}]' -%}
@@ -18,13 +19,14 @@
   },
   'gora': {
     'rooms': {'garderoba': [44.5, 20.5], 'pokoj_julia': [77.1, 17.7], 'sypialnia_gora': [44.8, 46.0],
-              'biuro_miki': [21.4, 81.4], 'lazienka_gora': [59.4, 87.9], 'pokoj_timi': [85.3, 83.7]},
-    'sensors': [['sensor.shelly_htg3_serwerownia_temperature', 87.3, 43.7]],
-    'humidity': [['sensor.shelly_htg3_serwerownia_humidity', 87.3, 48.0]],
+              'biuro_miki': [21.4, 81.4], 'lazienka_gora': [59.4, 87.9], 'pokoj_timi': [85.3, 83.7],
+              'serwerownia': [87.3, 43.7], 'korytarz_gora': [69.7, 46.0]},
+    'sensors': [],
+    'humidity': [],
     'garden': [13.5, 16.0],
   },
 } -%}
-{%- set floorplan_ver = 3 -%}
+{%- set floorplan_ver = 5 -%}
 title: Dom
 views:
   # =====================================================================
@@ -184,6 +186,19 @@ views:
                 stan: odwroc
               confirmation:
                 text: Stan bramy wjazdowej jest odwrotny niż w rzeczywistości? Poprawić (brama się nie poruszy)?
+          # Pedestrian passage: opens the entrance gate ~1 m and stops it (script.brama_przejscie, only from closed)
+          - type: tile
+            entity: script.brama_przejscie
+            name: Przejście
+            icon: mdi:walk
+            state_content: last_triggered
+            grid_options:
+              columns: 6
+            tap_action:
+              action: perform-action
+              perform_action: script.brama_przejscie
+            hold_action:
+              action: more-info
           - type: tile
             entity: cover.brama_garazowa
             name: Brama garażowa
@@ -191,7 +206,7 @@ views:
               - state
               - last_changed
             grid_options:
-              columns: 6
+              columns: 12
             tap_action:
               action: toggle
             # Details of the reed switch (open/closed history, battery) rather than the cover itself
@@ -364,6 +379,60 @@ views:
               action: toggle
               confirmation:
                 text: Przełączyć ogrzewanie (wyłączone do odwołania / normalna praca)?
+            icon_tap_action:
+              action: none
+          # Thermostat setpoints back to target_temp from the role vars (automation ogrzewanie_nastawy_domyslne)
+          - type: tile
+            entity: automation.ogrzewanie_nastawy_domyslne
+            name: Nastawy domyślne termostatów
+            icon: mdi:thermostat-auto
+            hide_state: true
+            grid_options:
+              columns: 12
+            tap_action:
+              action: perform-action
+              perform_action: automation.trigger
+              target:
+                entity_id: automation.ogrzewanie_nastawy_domyslne
+              confirmation:
+                text: Ustawić wszystkie termostaty na nastawy domyślne?
+            icon_tap_action:
+              action: none
+            hold_action:
+              action: none
+{% for tryb, nazwa, ikona, kolor in [('grzanie', 'Wszystkie na grzanie', 'mdi:thermometer-chevron-up', 'deep-orange'), ('chlodzenie', 'Wszystkie na chłodzenie', 'mdi:thermometer-chevron-down', 'blue')] %}
+          - type: tile
+            entity: automation.ogrzewanie_nastawy_{{ tryb }}
+            name: "{{ nazwa }} ({{ home_assistant_config.climate_presets[tryb] | int }}°)"
+            icon: {{ ikona }}
+            color: {{ kolor }}
+            hide_state: true
+            grid_options:
+              columns: 6
+            tap_action:
+              action: perform-action
+              perform_action: automation.trigger
+              target:
+                entity_id: automation.ogrzewanie_nastawy_{{ tryb }}
+              confirmation:
+                text: Ustawić wszystkie termostaty na {{ home_assistant_config.climate_presets[tryb] | int }} °C?
+            icon_tap_action:
+              action: none
+            hold_action:
+              action: none
+{% endfor %}
+          # Away mode: all zones at the away setpoint, defaults back when switched off (automation ogrzewanie_wyjazd)
+          - type: tile
+            entity: input_boolean.ogrzewanie_wyjazd
+            name: "Wyjazd – wszystkie {{ home_assistant_config.climate_presets.wyjazd | int }}°, po wyłączeniu domyślne"
+            icon: mdi:home-export-outline
+            color: purple
+            grid_options:
+              columns: 12
+            tap_action:
+              action: toggle
+              confirmation:
+                text: Przełączyć tryb wyjazdu (wyjazd / powrót do nastaw domyślnych)?
             icon_tap_action:
               action: none
           - type: tile
@@ -894,7 +963,7 @@ views:
             title: Zmiana temperatury (K/h)
             hours_to_show: 24
             entities:
-{% for i in home_assistant_config.climate %}
+{% for i in home_assistant_config.climate if i.room_alerts | default(true) %}
               - entity: sensor.zmiana_temperatury_{{ i.name }}
                 name: {{ i.label | default(room_labels[i.name] | default(i.name)) }}
 {% endfor %}
@@ -1766,13 +1835,14 @@ views:
                 ['Parter 4–6 – salon', 'switch.sonoff_4chpror3_ogrzewanie_dol1_salon'],
                 ['Parter 7 – kuchnia', 'switch.sonoff_4chpror3_ogrzewanie_dol1_kuchnia'],
                 ['Parter 8 – korytarz', 'switch.sonoff_4chpror3_ogrzewanie_dol2_korytarz'],
-                ['Piętro 1–3 – pokój Julia', 'switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_julia'],
+                ['Piętro 1 – serwerownia', 'switch.sonoff_4chpror3_ogrzewanie_gora2_serwerownia'],
+                ['Piętro 2–3 – pokój Julia', 'switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_julia'],
                 ['Piętro 4 – garderoba', 'switch.sonoff_4chpror3_ogrzewanie_gora1_garderoba'],
                 ['Piętro 5–6 – sypialnia', 'switch.sonoff_4chpror3_ogrzewanie_gora1_sypialnia'],
-                ['Piętro 7–9 – biuro Miki', 'switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_nad_garazem'],
+                ['Piętro 7 – korytarz', 'switch.sonoff_4chpror3_ogrzewanie_gora2_korytarz'],
+                ['Piętro 8–9 – biuro Miki', 'switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_nad_garazem'],
                 ['Piętro 10 – łazienka', 'switch.sonoff_4chpror3_ogrzewanie_gora2_lazienka'],
-                ['Piętro 11 – pokój Timi', 'switch.sonoff_4chpror3_ogrzewanie_gora2_pokoj_timi'],
-                ['Piętro 12 – korytarz', 'switch.sonoff_4chpror3_ogrzewanie_gora2_korytarz'],
+                ['Piętro 11–12 – pokój Timi', 'switch.sonoff_4chpror3_ogrzewanie_gora2_pokoj_timi'],
               ] %}
               | Pętla | Stan | Otwarcie |
               |---|---|---:|
@@ -1948,6 +2018,18 @@ views:
             tap_action:
               action: toggle
           - type: tile
+            entity: script.brama_przejscie
+            name: Przejście bramą
+            icon: mdi:walk
+            state_content: last_triggered
+            grid_options:
+              columns: 6
+            tap_action:
+              action: perform-action
+              perform_action: script.brama_przejscie
+            hold_action:
+              action: more-info
+          - type: tile
             entity: sensor.brama_wjazdowa_obraz
             name: Brama wjazdowa wg kamery
             state_content:
@@ -1962,7 +2044,7 @@ views:
               - state
               - last_changed
             grid_options:
-              columns: 6
+              columns: 12
           - type: tile
             entity: select.reolink_furtka_play_quick_reply_message
             name: Szybka odpowiedź
@@ -2373,7 +2455,7 @@ views:
               - condition: numeric_state
                 below: 20
             entities:
-{% for b in ['th_salon', 'th_kuchnia', 'th_sypialnia_dol', 'th_lazienka_dol', 'th_przedpokoj', 'th_garaz', 'th_ogrod', 'th_pokoj_timi', 'th_lazienka_gora', 'th_garderoba', 'shelly_htg3_pokoj_julia', 'door_brama_garaz', 'ikea_5b_kuchnia', 'button_state_dol_1'] %}
+{% for b in ['th_salon', 'th_kuchnia', 'th_sypialnia_dol', 'th_lazienka_dol', 'th_przedpokoj', 'th_garaz', 'th_ogrod', 'th_pokoj_timi', 'th_lazienka_gora', 'th_garderoba', 'th_korytarz_gora', 'shelly_htg3_pokoj_julia', 'door_brama_garaz', 'ikea_5b_kuchnia', 'button_state_dol_1'] %}
               - sensor.{{ b }}_battery
 {% endfor %}
             card:
@@ -2385,7 +2467,7 @@ views:
               - condition: state
                 state: unavailable
             entities:
-{% for b in ['th_salon', 'th_kuchnia', 'th_sypialnia_dol', 'th_lazienka_dol', 'th_przedpokoj', 'th_garaz', 'th_ogrod', 'th_pokoj_timi', 'th_lazienka_gora', 'th_garderoba', 'shelly_htg3_pokoj_julia', 'door_brama_garaz', 'ikea_5b_kuchnia', 'button_state_dol_1'] %}
+{% for b in ['th_salon', 'th_kuchnia', 'th_sypialnia_dol', 'th_lazienka_dol', 'th_przedpokoj', 'th_garaz', 'th_ogrod', 'th_pokoj_timi', 'th_lazienka_gora', 'th_garderoba', 'th_korytarz_gora', 'shelly_htg3_pokoj_julia', 'door_brama_garaz', 'ikea_5b_kuchnia', 'button_state_dol_1'] %}
               - sensor.{{ b }}_battery
 {% endfor %}
             card:

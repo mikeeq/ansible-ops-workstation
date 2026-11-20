@@ -222,7 +222,7 @@
   - name: pokoje_etykiety
     unique_id: pokoje_etykiety
     icon: mdi:label-multiple
-    state: "11"
+    state: "13"
     attributes:
       przedpokoj: Korytarz
       lazienka_dol: Łazienka dół
@@ -232,9 +232,11 @@
       pokoj_julia: Pokój Julia
       sypialnia_gora: Sypialnia
       garderoba: Garderoba
+      korytarz_gora: Korytarz góra
       biuro_miki: Biuro Miki
       lazienka_gora: Łazienka góra
       pokoj_timi: Pokój Timi
+      serwerownia: Serwerownia
 
 - binary_sensor:
   # Holds the last flame state while OpenTherm is unavailable, so restarts are not counted as burner starts
@@ -274,8 +276,8 @@
          or is_state('alert.pokoj_szybko_sie_nagrzewa', 'on') }}
     device_class: problem
 
-  # Room alerts from sensor.zmiana_temperatury_* (K/h, sensors/temperatura_zmiana.yaml). Only heated rooms – the
-  # server room has no thermostat, its window is opened on purpose. Bathrooms: showers and airing, higher limit.
+  # Room alerts from sensor.zmiana_temperatury_* (K/h, sensors/temperatura_zmiana.yaml). The server room has no
+  # rate sensor (room_alerts: false), its window is opened on purpose. Bathrooms: showers and airing, higher limit.
   - name: okno_otwarte
     unique_id: okno_otwarte
     device_class: window
@@ -470,7 +472,7 @@
       icon: mdi:battery-alert
       state: >
         {% set ids = ['th_salon', 'th_kuchnia', 'th_sypialnia_dol', 'th_lazienka_dol', 'th_przedpokoj',
-                      'th_garaz', 'th_ogrod', 'th_pokoj_timi', 'th_lazienka_gora', 'th_garderoba',
+                      'th_garaz', 'th_ogrod', 'th_pokoj_timi', 'th_lazienka_gora', 'th_garderoba', 'th_korytarz_gora',
                       'shelly_htg3_pokoj_julia', 'door_brama_garaz', 'ikea_5b_kuchnia', 'button_state_dol_1'] %}
         {% set ns = namespace(n=0) %}
         {% for s in ids | map('regex_replace', '^(.*)$', 'sensor.\\1_battery') | map('states') %}

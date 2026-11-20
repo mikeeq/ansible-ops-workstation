@@ -1,0 +1,9 @@
+---
+# Grafana on this machine for the OpenWrt ISP probe (see isp-probe-openwrt.yaml).
+# Override the probe address: -e isp_probe_grafana_vm_url=http://<probe-ip>:8428
+- name: ISP probe Grafana
+  hosts:
+    - localhost
+  become: false
+  roles:
+    - mikeeq.apps_server.isp_probe_grafana

@@ -1,0 +1,50 @@
+---
+- name: Check docker-compose executable is present
+  ansible.builtin.command: which docker-compose
+  register: isp_probe_grafana_compose
+  failed_when: false
+  changed_when: false
+
+- name: Fail when docker-compose is missing
+  ansible.builtin.fail:
+    msg: "docker-compose is not found! You need to install it first."
+  when: isp_probe_grafana_compose.rc != 0
+
+- name: Ensure install dirs exist
+  ansible.builtin.file:
+    path: "{{ isp_probe_grafana_install_path }}/{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - provisioning/datasources
+    - provisioning/dashboards
+
+- name: Deploy templates
+  ansible.builtin.template:
+    src: "{{ item }}"
+    dest: "{{ isp_probe_grafana_install_path }}/{{ item }}"
+    mode: "0644"
+  loop:
+    - docker-compose.yaml
+    - provisioning/datasources/isp-probe.yaml
+  notify: Restart isp-probe-grafana
+
+- name: Deploy dashboards
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ isp_probe_grafana_install_path }}/provisioning/dashboards/{{ item }}"
+    mode: "0644"
+  loop:
+    - dashboards.yaml
+    - isp-probe.json
+
+- name: Run using docker-compose
+  ansible.builtin.command: docker-compose up -d
+  register: isp_probe_grafana_up
+  changed_when: "'Started' in isp_probe_grafana_up.stderr or 'Created' in isp_probe_grafana_up.stderr"
+  args:
+    chdir: "{{ isp_probe_grafana_install_path }}"
+
+- name: Show Grafana URL
+  ansible.builtin.debug:
+    msg: "Grafana: http://localhost:{{ isp_probe_grafana_port }}/d/isp-probe (data from {{ isp_probe_grafana_vm_url }})"
