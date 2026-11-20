@@ -1,0 +1,18 @@
+---
+# Runs last: the SSH session to the old LAN address dies once network reloads.
+- name: Check current LAN address
+  ansible.builtin.command: uci get network.lan.ipaddr
+  register: openwrt_isp_probe_lan_current
+  changed_when: false
+
+- name: Move LAN to {{ openwrt_isp_probe_lan_ipaddr }}
+  ansible.builtin.shell: |
+    uci set network.lan.ipaddr='{{ openwrt_isp_probe_lan_ipaddr }}'
+    uci commit network
+    (sleep 3; /etc/init.d/network reload) >/dev/null 2>&1 &
+  when: openwrt_isp_probe_lan_current.stdout != openwrt_isp_probe_lan_ipaddr
+
+- name: Remind about the new LAN address
+  ansible.builtin.debug:
+    msg: "LAN moved to {{ openwrt_isp_probe_lan_ipaddr }} - use it as ansible_host from now on."
+  when: openwrt_isp_probe_lan_current.stdout != openwrt_isp_probe_lan_ipaddr

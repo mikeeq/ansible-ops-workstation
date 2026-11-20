@@ -1,0 +1,57 @@
+---
+# Release tarballs are downloaded and unpacked on the controller, only the
+# binaries are copied to the router (its /tmp is RAM and flash is small).
+
+- name: Download and unpack binaries on the controller
+  delegate_to: localhost
+  become: false
+  run_once: true
+  block:
+    - name: Ensure cache dir exists
+      ansible.builtin.file:
+        path: "{{ openwrt_isp_probe_cache_dir }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "vm-{{ openwrt_isp_probe_vm_version }}-{{ openwrt_isp_probe_vm_arch }}"
+        - "speedtest-{{ openwrt_isp_probe_speedtest_version }}-{{ openwrt_isp_probe_st_arch }}"
+
+    - name: Download VictoriaMetrics
+      ansible.builtin.get_url:
+        url: "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/{{ openwrt_isp_probe_vm_version }}/victoria-metrics-linux-{{ openwrt_isp_probe_vm_arch }}-{{ openwrt_isp_probe_vm_version }}.tar.gz"
+        dest: "{{ openwrt_isp_probe_cache_dir }}/vm-{{ openwrt_isp_probe_vm_version }}-{{ openwrt_isp_probe_vm_arch }}.tar.gz"
+        checksum: "{{ openwrt_isp_probe_vm_checksums[openwrt_isp_probe_vm_arch] }}"
+        mode: "0644"
+
+    - name: Download Ookla speedtest
+      ansible.builtin.get_url:
+        url: "https://install.speedtest.net/app/cli/ookla-speedtest-{{ openwrt_isp_probe_speedtest_version }}-linux-{{ openwrt_isp_probe_st_arch }}.tgz"
+        dest: "{{ openwrt_isp_probe_cache_dir }}/speedtest-{{ openwrt_isp_probe_speedtest_version }}-{{ openwrt_isp_probe_st_arch }}.tgz"
+        checksum: "{{ openwrt_isp_probe_speedtest_checksums[openwrt_isp_probe_st_arch] }}"
+        mode: "0644"
+
+    - name: Unpack VictoriaMetrics
+      ansible.builtin.unarchive:
+        src: "{{ openwrt_isp_probe_cache_dir }}/vm-{{ openwrt_isp_probe_vm_version }}-{{ openwrt_isp_probe_vm_arch }}.tar.gz"
+        dest: "{{ openwrt_isp_probe_cache_dir }}/vm-{{ openwrt_isp_probe_vm_version }}-{{ openwrt_isp_probe_vm_arch }}"
+        creates: "{{ openwrt_isp_probe_cache_dir }}/vm-{{ openwrt_isp_probe_vm_version }}-{{ openwrt_isp_probe_vm_arch }}/victoria-metrics-prod"
+
+    - name: Unpack Ookla speedtest
+      ansible.builtin.unarchive:
+        src: "{{ openwrt_isp_probe_cache_dir }}/speedtest-{{ openwrt_isp_probe_speedtest_version }}-{{ openwrt_isp_probe_st_arch }}.tgz"
+        dest: "{{ openwrt_isp_probe_cache_dir }}/speedtest-{{ openwrt_isp_probe_speedtest_version }}-{{ openwrt_isp_probe_st_arch }}"
+        include: [speedtest]
+        creates: "{{ openwrt_isp_probe_cache_dir }}/speedtest-{{ openwrt_isp_probe_speedtest_version }}-{{ openwrt_isp_probe_st_arch }}/speedtest"
+
+- name: Copy VictoriaMetrics binary
+  ansible.builtin.copy:
+    src: "{{ openwrt_isp_probe_cache_dir }}/vm-{{ openwrt_isp_probe_vm_version }}-{{ openwrt_isp_probe_vm_arch }}/victoria-metrics-prod"
+    dest: /usr/bin/victoria-metrics
+    mode: "0755"
+  notify: Restart victoria-metrics
+
+- name: Copy Ookla speedtest binary
+  ansible.builtin.copy:
+    src: "{{ openwrt_isp_probe_cache_dir }}/speedtest-{{ openwrt_isp_probe_speedtest_version }}-{{ openwrt_isp_probe_st_arch }}/speedtest"
+    dest: /usr/bin/speedtest
+    mode: "0755"

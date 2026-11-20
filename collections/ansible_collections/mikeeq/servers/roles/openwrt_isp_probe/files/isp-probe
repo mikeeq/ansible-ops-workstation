@@ -1,0 +1,518 @@
+#!/bin/sh
+# isp-probe - lightweight ISP quality collector for OpenWrt.
+#
+# Metrics are written as InfluxDB line protocol to a local VictoriaMetrics.
+# Anomalies go to a human readable event log and every speedtest is kept in a
+# monthly CSV file (with the Ookla result URL) as evidence for the ISP.
+#
+# Usage: isp-probe run | status | event MESSAGE | export [DURATION] [FILE]
+#        isp-probe report [DAYS] [FILE]
+
+CONF=${ISP_PROBE_CONF:-/etc/isp-probe.conf}
+
+PROBE_NAME=isp-probe
+DATA_DIR=/root/isp-probe
+RUN_DIR=/tmp/isp-probe
+VM_URL=http://127.0.0.1:8428
+PING_TARGETS="1.1.1.1 8.8.8.8 9.9.9.9"
+PING_GATEWAY=1
+PING_ROUNDS=60
+LOSS_EVENT_PCT=5
+HTTP_URLS="https://www.google.com/generate_204 https://cp.cloudflare.com/generate_204"
+HTTP_TIMEOUT=10
+DNS_NAMES="google.com"
+DNS_SERVERS=""
+CHECK_INTERVAL=60
+SPEEDTEST_INTERVAL=300
+SPEEDTEST_TIMEOUT=120
+SPEEDTEST_SERVER_ID=""
+CONTRACT_DOWN_MBPS=0
+CONTRACT_UP_MBPS=0
+USUAL_DOWN_MBPS=0
+USUAL_UP_MBPS=0
+MIN_DOWN_MBPS=0
+MIN_UP_MBPS=0
+WAN_IFACE=wan
+REQUIRE_TIME_SYNC=1
+SPOOL_MAX_KB=8192
+EVENT_LOG_MAX_KB=2048
+EVENT_LOG_KEEP=5
+CSV_KEEP_MONTHS=6
+LOW_DISK_KB=12288
+
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+
+now() { date +%s; }
+
+uptime_cs() { awk '{ printf "%d", $1 * 100 }' /proc/uptime; }
+
+time_ok() {
+  [ "$REQUIRE_TIME_SYNC" = 1 ] || return 0
+  # our ntp hotplug flag, or the stock OpenWrt "ntpd says time is valid" marker
+  [ -f "$RUN_DIR/timesync" ] || [ -f /var/state/dnsmasqsec ]
+}
+
+log_event() {
+  logger -t isp-probe "$*"
+  f="$DATA_DIR/events.log"
+  (
+    flock 9
+    echo "$(date '+%Y-%m-%d %H:%M:%S %Z') $*" >>"$f"
+    if [ "$(wc -c <"$f")" -gt $((EVENT_LOG_MAX_KB * 1024)) ]; then
+      gzip -c "$f" >"$DATA_DIR/events-$(date +%Y%m%d%H%M%S).log.gz" && : >"$f"
+    fi
+  ) 9>"$RUN_DIR/events.lock"
+}
+
+# push NAME - spool line protocol from stdin and send it to VictoriaMetrics.
+# Unsent lines stay in the spool (RAM) and are retried on the next push.
+push() {
+  spool="$RUN_DIR/spool/$1.lp"
+  cat >>"$spool"
+  [ -s "$spool" ] || return 0
+  if [ "$(wc -c <"$spool")" -gt $((SPOOL_MAX_KB * 1024)) ]; then
+    tail -c $((SPOOL_MAX_KB * 512)) "$spool" | sed 1d >"$spool.tmp" && mv "$spool.tmp" "$spool"
+  fi
+  if curl -sf -m 15 -o /dev/null --data-binary @"$spool" \
+    "$VM_URL/write?precision=s&extra_label=probe=$PROBE_NAME"; then
+    rm -f "$spool"
+  fi
+}
+
+# emit NAME - split awk output into metrics (pushed) and "#" event lines (logged)
+emit() {
+  out=$(cat)
+  echo "$out" | grep -v '^#' | grep . | push "$1"
+  echo "$out" | sed -n 's/^#//p' | while IFS= read -r ev; do log_event "$ev"; done
+}
+
+sleep_rest() {
+  rest=$(($1 - ($(now) - $2)))
+  [ "$rest" -gt 0 ] && sleep "$rest"
+}
+
+gateway() {
+  ip -4 route show default 2>/dev/null | awk '$1 == "default" { print $3; exit }'
+}
+
+# One fping round per second for PING_ROUNDS seconds against every target.
+# Per target: loss, rtt, jitter, longest loss streak. Overall: seconds in
+# which no internet target answered (= internet outage seconds).
+ping_loop() {
+  while :; do
+    start=$(now)
+    synced=0
+    time_ok && synced=1
+    gw=""
+    [ "$PING_GATEWAY" = 1 ] && gw=$(gateway)
+    # shellcheck disable=SC2086
+    out=$(fping -q -C "$PING_ROUNDS" -p 1000 -t 900 -r 0 $gw $PING_TARGETS 2>&1)
+    if [ "$synced" = 1 ]; then
+      echo "$out" | awk -v ts="$(now)" -v gw="$gw" -v rounds="$PING_ROUNDS" \
+        -v loss_ev="$LOSS_EVENT_PCT" '
+        $2 != ":" || NF < 3 { next }
+        {
+          tgt = $1; kind = (tgt == gw) ? "gateway" : "internet"
+          if (kind == "internet") inet++
+          recv = 0; sum = 0; min = -1; max = 0; jsum = 0; jn = 0
+          prevok = 0; streak = 0; maxstreak = 0; n = NF - 2
+          for (i = 3; i <= NF; i++) {
+            r = i - 2
+            if ($i == "-") {
+              streak++; if (streak > maxstreak) maxstreak = streak
+              prevok = 0; continue
+            }
+            x = $i + 0; streak = 0; recv++; sum += x
+            if (min < 0 || x < min) min = x
+            if (x > max) max = x
+            if (prevok) { d = x - prev; jsum += (d < 0 ? -d : d); jn++ }
+            prev = x; prevok = 1
+            if (kind == "internet") ok[r] = 1
+          }
+          loss = (n - recv) * 100 / n
+          line = sprintf("ping,target=%s,kind=%s sent=%di,received=%di,loss_pct=%.2f,max_loss_streak_s=%di",
+            tgt, kind, n, recv, loss, maxstreak)
+          if (recv > 0)
+            line = line sprintf(",rtt_min_ms=%.2f,rtt_avg_ms=%.2f,rtt_max_ms=%.2f", min, sum / recv, max)
+          if (jn > 0) line = line sprintf(",jitter_ms=%.2f", jsum / jn)
+          print line " " ts
+          if (kind == "gateway") gwloss = loss
+          else if (loss >= loss_ev) lossy = lossy sprintf(" %s=%.0f%%", tgt, loss)
+        }
+        END {
+          if (!inet) exit
+          out = 0; streak = 0; maxstreak = 0
+          for (r = 1; r <= rounds; r++) {
+            if (r in ok) { streak = 0; continue }
+            out++; streak++; if (streak > maxstreak) maxstreak = streak
+          }
+          printf "connectivity rounds=%di,outage_s=%di,max_outage_streak_s=%di,up_pct=%.2f %s\n",
+            rounds, out, maxstreak, (rounds - out) * 100 / rounds, ts
+          gwinfo = (gw == "") ? "no default route" : sprintf("gateway %s loss %.0f%%", gw, gwloss)
+          if (out > 0)
+            printf "#INTERNET OUTAGE: %ds/%ds without reply from any target (longest %ds), %s\n",
+              out, rounds, maxstreak, gwinfo
+          else if (lossy != "")
+            printf "#PACKET LOSS:%s (%s)\n", lossy, gwinfo
+          if (gw != "" && gwloss >= loss_ev)
+            printf "#LOCAL GATEWAY LOSS: %s %.0f%% (ISP router or cable)\n", gw, gwloss
+        }' | emit ping
+    fi
+    sleep_rest "$PING_ROUNDS" "$start"
+  done
+}
+
+check_http() {
+  ts=$1
+  for url in $HTTP_URLS; do
+    host=$(echo "$url" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')
+    r=$(curl -o /dev/null -s -m "$HTTP_TIMEOUT" \
+      -w '%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}' \
+      "$url")
+    rc=$?
+    echo "$r" | awk -v h="$host" -v rc="$rc" -v ts="$ts" '{
+      ok = (rc == 0 && $1 > 0 && $1 < 400) ? 1 : 0
+      printf "http,host=%s ok=%di,curl_rc=%di,code=%di", h, ok, rc, $1
+      if (rc == 0)
+        printf ",dns_ms=%.1f,connect_ms=%.1f,tls_ms=%.1f,ttfb_ms=%.1f,total_ms=%.1f", $2 * 1000, $3 * 1000, $4 * 1000, $5 * 1000, $6 * 1000
+      printf " %s\n", ts
+      if (!ok) printf "#HTTP FAILED: %s (curl rc=%d, http %s)\n", h, rc, $1
+    }'
+  done
+}
+
+check_dns() {
+  ts=$1
+  servers=$DNS_SERVERS
+  [ -n "$servers" ] || servers=$(awk '$1 == "nameserver" { print $2 }' \
+    /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null)
+  for s in $servers; do
+    for n in $DNS_NAMES; do
+      t0=$(uptime_cs)
+      nslookup "$n" "$s" >/dev/null 2>&1
+      rc=$?
+      t1=$(uptime_cs)
+      echo "dns,server=$s,name=$n ok=$((rc == 0))i,time_ms=$(((t1 - t0) * 10))i $ts"
+      [ "$rc" = 0 ] || echo "#DNS FAILED: $n via $s"
+    done
+  done
+}
+
+# lan_bytes - "down up" bytes forwarded between WAN and LAN clients (nftables
+# counters from /etc/nftables.d/90-isp-probe.nft; router-local traffic such as
+# the speedtest is not counted)
+lan_bytes() {
+  for c in isp_probe_lan_down isp_probe_lan_up; do
+    nft list counter inet fw4 "$c" 2>/dev/null |
+      awk '{ for (i = 1; i < NF; i++) if ($i == "bytes") { print $(i + 1); exit } }'
+  done | tr '\n' ' '
+}
+
+check_wan() {
+  ts=$1
+  up=0
+  wan_uptime=0
+  dev=""
+  st=$(ifstatus "$WAN_IFACE" 2>/dev/null)
+  case "$st" in
+    "{"*)
+      [ "$(echo "$st" | jsonfilter -e '@.up')" = true ] && up=1
+      wan_uptime=$(echo "$st" | jsonfilter -e '@.uptime')
+      dev=$(echo "$st" | jsonfilter -e '@.l3_device')
+      ;;
+  esac
+  [ -n "$dev" ] || dev=$(ip -4 route show default 2>/dev/null |
+    awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+  [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ] || return 0
+  s=/sys/class/net/$dev
+  carrier=$(cat "$s/carrier" 2>/dev/null || echo 0)
+  # shellcheck disable=SC2046
+  set -- $(lan_bytes)
+  [ $# = 2 ] && echo "lan down_bytes=${1}i,up_bytes=${2}i $ts"
+  echo "wan,iface=$WAN_IFACE,dev=$dev up=${up}i,carrier=${carrier}i,uptime_s=${wan_uptime:-0}i,rx_bytes=$(cat "$s/statistics/rx_bytes")i,tx_bytes=$(cat "$s/statistics/tx_bytes")i,rx_errors=$(cat "$s/statistics/rx_errors")i,rx_dropped=$(cat "$s/statistics/rx_dropped")i $ts"
+}
+
+check_probe() {
+  ts=$1
+  free_kb=$(df -k "$DATA_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }')
+  temp=""
+  [ -r /sys/class/thermal/thermal_zone0/temp ] &&
+    temp=$(awk '{ printf ",temp_c=%.1f", $1 / 1000 }' /sys/class/thermal/thermal_zone0/temp)
+  awk -v ts="$ts" -v free="${free_kb:-0}" -v temp="$temp" '
+    FILENAME == "/proc/uptime" { up = int($1) }
+    FILENAME == "/proc/loadavg" { load = $1 }
+    FILENAME == "/proc/meminfo" && $1 == "MemAvailable:" { mem = $2 }
+    END { printf "probe uptime_s=%di,load1=%s,mem_available_kb=%di,data_free_kb=%di%s %s\n", up, load, mem, free, temp, ts }
+  ' /proc/uptime /proc/loadavg /proc/meminfo
+}
+
+check_loop() {
+  while :; do
+    start=$(now)
+    if time_ok; then
+      {
+        check_http "$start"
+        check_dns "$start"
+        check_wan "$start"
+        check_probe "$start"
+      } | emit check
+    fi
+    sleep_rest "$CHECK_INTERVAL" "$start"
+  done
+}
+
+# keep_newest GLOB N - delete all but the N newest files matching GLOB
+keep_newest() {
+  # shellcheck disable=SC2012,SC2086
+  ls -1 $1 2>/dev/null | sort -r | awk -v keep="$2" 'NR > keep' |
+    while read -r f; do rm -f "$f"; done
+}
+
+housekeeping() {
+  dir="$DATA_DIR/speedtest"
+  cur="$dir/$(date +%Y-%m).csv"
+  for f in "$dir"/*.csv; do
+    [ -f "$f" ] && [ "$f" != "$cur" ] && gzip -f "$f"
+  done
+  keep_newest "$dir/*.csv.gz" "$CSV_KEEP_MONTHS"
+  keep_newest "$DATA_DIR/events-*.log.gz" "$EVENT_LOG_KEEP"
+  # Last line of defence for the flash: drop the oldest archives first.
+  # VictoriaMetrics itself turns read-only below -storage.minFreeDiskSpaceBytes.
+  free=$(df -k "$DATA_DIR" | awk 'NR == 2 { print $4 }')
+  while [ "${free:-0}" -lt "$LOW_DISK_KB" ]; do
+    # shellcheck disable=SC2012
+    old=$(ls -1tr "$dir"/*.csv.gz "$DATA_DIR"/events-*.log.gz 2>/dev/null | head -n 1)
+    [ -n "$old" ] || break
+    rm -f "$old"
+    log_event "LOW FLASH SPACE: ${free} KB free, removed $old"
+    free=$(df -k "$DATA_DIR" | awk 'NR == 2 { print $4 }')
+  done
+}
+
+CSV_HEADER="time,status,download_mbps,upload_mbps,ping_ms,jitter_ms,latency_down_ms,latency_up_ms,packet_loss_pct,server_id,server,isp,external_ip,result_url,lan_down_mbps,lan_up_mbps"
+
+csv_row() {
+  f="$DATA_DIR/speedtest/$(date +%Y-%m).csv"
+  # keep files self-consistent when the column set changes
+  if [ -s "$f" ] && [ "$(head -n 1 "$f")" != "$CSV_HEADER" ]; then
+    mv "$f" "${f%.csv}-$(date +%s).csv"
+  fi
+  [ -s "$f" ] || echo "$CSV_HEADER" >"$f"
+  echo "$(date '+%Y-%m-%d %H:%M:%S'),$*" >>"$f"
+}
+
+# contract, usually available and minimum speeds as reference fields for dashboards
+limits() {
+  awk -v cd="$CONTRACT_DOWN_MBPS" -v cu="$CONTRACT_UP_MBPS" -v ud="$USUAL_DOWN_MBPS" -v uu="$USUAL_UP_MBPS" \
+    -v md="$MIN_DOWN_MBPS" -v mu="$MIN_UP_MBPS" 'BEGIN {
+    if (cd > 0) printf ",contract_down_mbps=%s", cd
+    if (cu > 0) printf ",contract_up_mbps=%s", cu
+    if (ud > 0) printf ",usual_down_mbps=%s", ud
+    if (uu > 0) printf ",usual_up_mbps=%s", uu
+    if (md > 0) printf ",min_down_mbps=%s", md
+    if (mu > 0) printf ",min_up_mbps=%s", mu
+  }'
+}
+
+speedtest_once() {
+  ts=$(now)
+  lan0=$(lan_bytes)
+  t0=$(uptime_cs)
+  srv=""
+  [ -n "$SPEEDTEST_SERVER_ID" ] && srv="--server-id=$SPEEDTEST_SERVER_ID"
+  # shellcheck disable=SC2086
+  out=$(timeout "$SPEEDTEST_TIMEOUT" speedtest --accept-license --accept-gdpr \
+    --format=json --progress=no $srv 2>"$RUN_DIR/speedtest.err")
+  rc=$?
+  # average throughput of LAN clients while the test ran (household traffic)
+  # shellcheck disable=SC2046,SC2086
+  set -- $lan0 $(lan_bytes) "$t0" "$(uptime_cs)"
+  LANDN='' LANUP=''
+  if [ $# = 6 ]; then
+    LANDN=$(awk -v a="$1" -v b="$3" -v t0="$5" -v t1="$6" 'BEGIN { d = b - a; s = (t1 - t0) / 100; printf "%.2f", (d > 0 && s > 0) ? d * 8 / 1e6 / s : 0 }')
+    LANUP=$(awk -v a="$2" -v b="$4" -v t0="$5" -v t1="$6" 'BEGIN { d = b - a; s = (t1 - t0) / 100; printf "%.2f", (d > 0 && s > 0) ? d * 8 / 1e6 / s : 0 }')
+  fi
+  lanf=""
+  [ -n "$LANDN" ] && lanf=",lan_down_mbps=$LANDN,lan_up_mbps=$LANUP"
+  res=$(echo "$out" | grep '"type":"result"' | tail -n 1)
+  if [ "$rc" != 0 ] || [ -z "$res" ]; then
+    err=$(cat "$RUN_DIR/speedtest.err" 2>/dev/null; echo "$out")
+    err=$(echo "$err" | grep -o '"message":"[^"]*"' | tail -n 1 | cut -d'"' -f4)
+    [ -n "$err" ] || err="exit code $rc"
+    time_ok || return 0
+    # 0 Mb/s keeps failed tests visible on graphs and counts them as below the thresholds
+    echo "speedtest ok=0i,rc=${rc}i,download_mbps=0,upload_mbps=0,below_usual=1i,below_min=1i,below_usual_down=1i,below_usual_up=1i,below_min_down=1i,below_min_up=1i$lanf$(limits) $ts" | push speedtest
+    csv_row "error,,,,,,,,,,,,$(echo "$err" | tr -d ',"'),$LANDN,$LANUP"
+    log_event "SPEEDTEST FAILED: $err"
+    return 0
+  fi
+  time_ok || return 0
+
+  DL='' UL='' PING='' JIT='' PLOW='' PHIGH='' LDOWN='' LUP='' LOSS='' BDOWN='' BUP=''
+  SID='' SNAME='' SLOC='' ISP='' EXTIP='' URL=''
+  eval "$(jsonfilter -s "$res" \
+    -e 'DL=@.download.bandwidth' -e 'UL=@.upload.bandwidth' \
+    -e 'PING=@.ping.latency' -e 'JIT=@.ping.jitter' -e 'PLOW=@.ping.low' -e 'PHIGH=@.ping.high' \
+    -e 'LDOWN=@.download.latency.iqm' -e 'LUP=@.upload.latency.iqm' -e 'LOSS=@.packetLoss' \
+    -e 'BDOWN=@.download.bytes' -e 'BUP=@.upload.bytes' \
+    -e 'SID=@.server.id' -e 'SNAME=@.server.name' -e 'SLOC=@.server.location' \
+    -e 'ISP=@.isp' -e 'EXTIP=@.interface.externalIp' -e 'URL=@.result.url')"
+
+  awk -v ts="$ts" -v sid="$SID" -v dl="$DL" -v ul="$UL" -v ping="$PING" -v jit="$JIT" \
+    -v plow="$PLOW" -v phigh="$PHIGH" -v ldown="$LDOWN" -v lup="$LUP" -v loss="$LOSS" \
+    -v bdown="$BDOWN" -v bup="$BUP" -v cdown="$CONTRACT_DOWN_MBPS" -v cup="$CONTRACT_UP_MBPS" \
+    -v udown="$USUAL_DOWN_MBPS" -v uup="$USUAL_UP_MBPS" -v mdown="$MIN_DOWN_MBPS" -v mup="$MIN_UP_MBPS" \
+    -v lim="$lanf$(limits)" 'BEGIN {
+      down = dl * 8 / 1e6; up = ul * 8 / 1e6
+      bud = (udown > 0 && down < udown); buu = (uup > 0 && up < uup)
+      bmd = (mdown > 0 && down < mdown); bmu = (mup > 0 && up < mup)
+      line = sprintf("speedtest,server_id=%s ok=1i,download_mbps=%.2f,upload_mbps=%.2f,ping_ms=%.2f,jitter_ms=%.2f,below_usual=%di,below_min=%di,below_usual_down=%di,below_usual_up=%di,below_min_down=%di,below_min_up=%di%s",
+        sid, down, up, ping, jit, (bud || buu), (bmd || bmu), bud, buu, bmd, bmu, lim)
+      if (plow != "") line = line sprintf(",ping_low_ms=%.2f,ping_high_ms=%.2f", plow, phigh)
+      if (ldown != "") line = line sprintf(",latency_down_ms=%.2f,latency_up_ms=%.2f", ldown, lup)
+      if (loss != "") line = line sprintf(",packet_loss_pct=%.2f", loss)
+      if (bdown != "") line = line sprintf(",bytes_down=%di,bytes_up=%di", bdown, bup)
+      if (cdown > 0) line = line sprintf(",download_pct_of_contract=%.1f", down * 100 / cdown)
+      if (cup > 0) line = line sprintf(",upload_pct_of_contract=%.1f", up * 100 / cup)
+      print line " " ts
+    }' | push speedtest
+
+  down=$(awk -v v="$DL" 'BEGIN { printf "%.1f", v * 8 / 1e6 }')
+  up=$(awk -v v="$UL" 'BEGIN { printf "%.1f", v * 8 / 1e6 }')
+  server=$(echo "$SNAME $SLOC" | tr -d ',"')
+  csv_row "ok,$down,$up,$PING,$JIT,$LDOWN,$LUP,$LOSS,$SID,$server,$(echo "$ISP" | tr -d ',"'),$EXTIP,$URL,$LANDN,$LANUP"
+
+  level=$(awk -v d="$down" -v u="$up" -v md="$MIN_DOWN_MBPS" -v mu="$MIN_UP_MBPS" \
+    -v ud="$USUAL_DOWN_MBPS" -v uu="$USUAL_UP_MBPS" 'BEGIN {
+      if ((md > 0 && d < md) || (mu > 0 && u < mu)) print "MINIMUM"
+      else if ((ud > 0 && d < ud) || (uu > 0 && u < uu)) print "USUALLY AVAILABLE"
+    }')
+  [ -n "$level" ] &&
+    log_event "BELOW $level SPEED: down $down Mb/s (usual $USUAL_DOWN_MBPS, min $MIN_DOWN_MBPS), up $up Mb/s (usual $USUAL_UP_MBPS, min $MIN_UP_MBPS), ping $PING ms, server $server $URL"
+  if [ -n "$EXTIP" ]; then
+    # Ookla may test over IPv4 or IPv6 - compare within the same family only
+    fam=4
+    case "$EXTIP" in *:*) fam=6 ;; esac
+    old=$(cat "$RUN_DIR/external_ip$fam" 2>/dev/null)
+    [ -n "$old" ] && [ "$old" != "$EXTIP" ] &&
+      log_event "PUBLIC IP CHANGED: $old -> $EXTIP (ISP session reconnected)"
+    echo "$EXTIP" >"$RUN_DIR/external_ip$fam"
+  fi
+}
+
+speedtest_loop() {
+  [ "$SPEEDTEST_INTERVAL" -gt 0 ] || return 0
+  # let ping/check collect a baseline first
+  sleep 30
+  while :; do
+    start=$(now)
+    housekeeping
+    speedtest_once
+    sleep_rest "$SPEEDTEST_INTERVAL" "$start"
+  done
+}
+
+run() {
+  mkdir -p "$RUN_DIR/spool" "$DATA_DIR/speedtest"
+  [ "$REQUIRE_TIME_SYNC" = 1 ] && [ ! -f "$RUN_DIR/timesync" ] &&
+    logger -t isp-probe "waiting for NTP time sync before recording"
+  # The router has no RTC: log the start only once the clock is trusted.
+  # A large uptime here means internet/NTP was unavailable after boot.
+  (
+    while ! time_ok; do sleep 5; done
+    log_event "PROBE STARTED (router uptime $(cut -d' ' -f1 /proc/uptime)s at clock sync)"
+  ) &
+  pids=$!
+  ping_loop &
+  pids="$pids $!"
+  check_loop &
+  pids="$pids $!"
+  speedtest_loop &
+  pids="$pids $!"
+  # shellcheck disable=SC2064,SC2154
+  # STOPPED before STARTED = clean stop/reboot; STARTED alone = power cut or crash
+  trap "for p in $pids; do pkill -TERM -P \$p; kill \$p; done 2>/dev/null; time_ok && log_event 'PROBE STOPPED (service stop or reboot)'; exit 0" INT TERM
+  wait
+}
+
+status() {
+  echo "== services"
+  for s in victoria-metrics isp-probe; do
+    printf '%-18s %s\n' "$s" "$(/etc/init.d/"$s" status 2>/dev/null)"
+  done
+  printf 'time synced        %s\n' "$(time_ok && echo yes || echo no)"
+  echo "== disk"
+  df -h "$DATA_DIR" | tail -n 1
+  du -sh "$DATA_DIR" 2>/dev/null
+  echo "== last speedtests"
+  tail -n 5 "$DATA_DIR/speedtest/$(date +%Y-%m).csv" 2>/dev/null
+  echo "== last events"
+  tail -n 15 "$DATA_DIR/events.log" 2>/dev/null
+}
+
+# export [DURATION] [FILE] - dump all probe metrics as CSV (default: last 30d)
+export_csv() {
+  dur=${1:-30d}
+  file=${2:-/tmp/isp-probe-export-$(date +%Y%m%d%H%M).csv}
+  curl -sf -G "$VM_URL/api/v1/export/csv" \
+    --data-urlencode 'match[]={__name__=~"ping_.*|connectivity_.*|speedtest_.*|http_.*|dns_.*|wan_.*"}' \
+    --data-urlencode 'format=__timestamp__:rfc3339,__name__,__value__,target,kind,host,server,name,server_id' \
+    --data-urlencode "start=-$dur" >"$file" || { echo "export failed" >&2; return 1; }
+  echo "$file ($(wc -l <"$file") rows)"
+}
+
+vm_query() {
+  curl -sf -G "$VM_URL/api/v1/query" --data-urlencode "query=$1" --data-urlencode "time=$2" |
+    jsonfilter -e '@.data.result[0].value[1]' 2>/dev/null
+}
+
+# report [DAYS] [FILE] - compliance with the contract per calendar day (local
+# time): maximum speed reached at least once a day, usually available speed
+# for >= 80% of the day (share of tests), minimum speed in every test.
+report() {
+  days=${1:-30}
+  file=${2:-/tmp/isp-probe-report-$(date +%Y%m%d%H%M).csv}
+  echo "date,tests,failed,max_down_mbps,max_up_mbps,down_ge_usual_pct,up_ge_usual_pct,below_min_down,below_min_up,outage_s,max_ok,usual_ok,min_ok,compliant,complete" >"$file"
+  today=$(date -d "$(date +%Y-%m-%d) 00:00:00" +%s)
+  # last DAYS full days plus today so far (complete=no)
+  i=$days
+  while [ "$i" -ge 0 ]; do
+    d=$(date -d "@$((today - i * 86400 + 43200))" +%Y-%m-%d)
+    s=$(date -d "$d 00:00:00" +%s)
+    e=$(date -d "$(date -d "@$((s + 86400 + 43200))" +%Y-%m-%d) 00:00:00" +%s)
+    complete=yes
+    [ "$i" = 0 ] && e=$(now) && complete=no
+    w="$((e - s))s"
+    i=$((i - 1))
+    tests=$(vm_query "sum(count_over_time(speedtest_ok[$w]))" "$e")
+    [ -n "$tests" ] || continue
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$d" "$tests" \
+      "$(vm_query "sum(sum_over_time(speedtest_ok[$w]))" "$e")" \
+      "$(vm_query "max(max_over_time(speedtest_download_mbps[$w]))" "$e")" \
+      "$(vm_query "max(max_over_time(speedtest_upload_mbps[$w]))" "$e")" \
+      "$(vm_query "sum(sum_over_time(speedtest_below_usual_down[$w]))" "$e")" \
+      "$(vm_query "sum(sum_over_time(speedtest_below_usual_up[$w]))" "$e")" \
+      "$(vm_query "sum(sum_over_time(speedtest_below_min_down[$w]))" "$e")" \
+      "$(vm_query "sum(sum_over_time(speedtest_below_min_up[$w]))" "$e")" \
+      "$(vm_query "sum(sum_over_time(connectivity_outage_s[$w]))" "$e")" "$complete"
+  done | awk -F, -v cd="$CONTRACT_DOWN_MBPS" -v cu="$CONTRACT_UP_MBPS" '{
+      tests = $2; failed = tests - $3; bud = $6 + 0; buu = $7 + 0; bmd = $8 + 0; bmu = $9 + 0
+      dpct = 100 * (tests - bud) / tests; upct = 100 * (tests - buu) / tests
+      maxok = ($4 + 0 >= cd && $5 + 0 >= cu); usualok = (dpct >= 80 && upct >= 80); minok = (bmd == 0 && bmu == 0)
+      ok = maxok && usualok && minok
+      printf "%s,%d,%d,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%s,%s,%s,%s,%s\n", $1, tests, failed, $4, $5, dpct, upct,
+        bmd, bmu, $10, maxok ? "yes" : "NO", usualok ? "yes" : "NO", minok ? "yes" : "NO", ok ? "yes" : "NO", $11
+    }' >>"$file"
+  summary=$(awk -F, 'NR > 1 $15 == "yes" { n++; if ($14 == "NO") bad++ } END { printf "%d full days, %d not compliant", n, bad }' "$file")
+  echo "$file ($summary)"
+}
+
+case "$1" in
+  run) run ;;
+  report) shift; report "$@" ;;
+  status) status ;;
+  event) shift; mkdir -p "$RUN_DIR" "$DATA_DIR"; log_event "$*" ;;
+  export) shift; export_csv "$@" ;;
+  *) echo "Usage: $0 run | status | event MESSAGE | export [DURATION] [FILE] | report [DAYS] [FILE]" >&2; exit 1 ;;
+esac

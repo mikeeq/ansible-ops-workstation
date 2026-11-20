@@ -1,0 +1,11 @@
+---
+apiVersion: 1
+datasources:
+  - name: isp-probe
+    uid: isp-probe
+    type: prometheus
+    access: proxy
+    url: "{{ isp_probe_grafana_vm_url }}"
+    isDefault: true
+    jsonData:
+      timeInterval: "1m"

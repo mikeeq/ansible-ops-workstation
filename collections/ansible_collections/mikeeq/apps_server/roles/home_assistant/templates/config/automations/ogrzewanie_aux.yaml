@@ -78,15 +78,15 @@
               target:
                 entity_id: switch.sonoff_basic_ogrzewanie_pompa_cyrkulacyjna_pompa_cyrkulacyjna
 
-# Fewer night DHW reheats (the only non-condensing operation): 45 °C 22:00–05:00, 50 °C otherwise.
+# Fewer night DHW reheats (the only non-condensing operation): 45 °C 23:30–05:00 (after the evening showers), 50 °C otherwise.
 # Only switches between 45 and 50, so the 60 °C disinfection setpoint is left alone.
 - id: cwu_noc
   alias: cwu_noc
-  description: "CWU 45 °C w nocy (22–05), 50 °C w dzień"
+  description: "CWU 45 °C w nocy (23:30–05), 50 °C w dzień"
   mode: single
   triggers:
     - trigger: time
-      at: "22:00:00"
+      at: "23:30:00"
     - trigger: time
       at: "05:00:00"
     - trigger: homeassistant
@@ -97,7 +97,7 @@
     - choose:
         - conditions:
             - condition: time
-              after: "22:00:00"
+              after: "23:30:00"
               before: "05:00:00"
             - condition: numeric_state
               entity_id: number.opentherm_t_dhw_set
@@ -112,7 +112,7 @@
         - conditions:
             - condition: time
               after: "05:00:00"
-              before: "22:00:00"
+              before: "23:30:00"
             - condition: numeric_state
               entity_id: number.opentherm_t_dhw_set
               below: 50

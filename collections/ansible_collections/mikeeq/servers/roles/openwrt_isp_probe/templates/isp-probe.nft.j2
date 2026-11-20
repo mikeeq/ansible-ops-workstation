@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+# Included by fw4 into "table inet fw4": byte counters for traffic forwarded
+# between WAN and LAN clients, read by /usr/bin/isp-probe (router-local
+# traffic such as the speedtest itself is not counted).
+counter isp_probe_lan_down {
+}
+
+counter isp_probe_lan_up {
+}
+
+chain isp_probe_count {
+	type filter hook forward priority filter - 1; policy accept;
+	iifname "{{ openwrt_isp_probe_wan_dev }}" oifname "{{ openwrt_isp_probe_lan_dev }}" counter name "isp_probe_lan_down"
+	iifname "{{ openwrt_isp_probe_lan_dev }}" oifname "{{ openwrt_isp_probe_wan_dev }}" counter name "isp_probe_lan_up"
+}
