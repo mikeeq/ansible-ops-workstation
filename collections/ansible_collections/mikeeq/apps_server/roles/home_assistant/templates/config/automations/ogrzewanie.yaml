@@ -58,13 +58,14 @@
               target:
                 entity_id: switch.sonoff_4chpror3_ogrzewanie_piec_pompa_podlogowka
 
-# Heating curve: boiler setpoint from the outdoor temperature (Airly, IMGW fallback; 36 - 0.3 * T_out, 34-42 °C).
+# Heating curve: boiler setpoint from the outdoor temperature (Airly, IMGW fallback; 37 - 0.3 * T_out, 35-42 °C).
+# +1 K since 2026-11-25: at ~3 °C outside the kitchen and wardrobe loops ran nonstop below their setpoints.
 # The OpenTherm board keeps the last value when HA is down; written only when it changes (flash wear).
 # "Stałe ciepło" flag: 42 °C, so pauses end at 34 °C (42 - start_below) and Euroster caps the peaks at 38 °C;
 # works with or without the service mode, the curve value comes back as soon as the flag goes off.
 - id: ogrzewanie_krzywa_grzewcza
   alias: ogrzewanie_krzywa_grzewcza
-  description: "Nastawa kotła ch_target = 36 − 0,3 × temperatura zewnętrzna (Airly → IMGW), ograniczona do 34–42 °C; przy „stałym cieple” 42 °C"
+  description: "Nastawa kotła ch_target = 37 − 0,3 × temperatura zewnętrzna (Airly → IMGW), ograniczona do 35–42 °C; przy „stałym cieple” 42 °C"
   mode: single
   max_exceeded: silent
   triggers:
@@ -85,7 +86,7 @@
   variables:
     target: >-
       {{ 42 if is_state('input_boolean.ogrzewanie_serwis_cieplo', 'on') else
-      [[(36 - 0.3 * states('sensor.temperatura_zewnetrzna') | float(0)) | round(0), 34] | max, 42] | min | int }}
+      [[(37 - 0.3 * states('sensor.temperatura_zewnetrzna') | float(0)) | round(0), 35] | max, 42] | min | int }}
   actions:
     - if:
         - condition: template
