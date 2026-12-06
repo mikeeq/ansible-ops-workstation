@@ -6,7 +6,7 @@
   target_sensor: "sensor.{{ i.sensor_type | default('th') }}_{{ i.name }}_temperature"
   min_temp: 16
   max_temp: 24
-  # target_temp: 20.0
+  # No target_temp: it would override the restored setpoint on every restart (defaults only via the dashboard button)
   initial_hvac_mode: heat
   # Screed keeps releasing heat after the actuator closes, so stop at the setpoint
   cold_tolerance: 0.3

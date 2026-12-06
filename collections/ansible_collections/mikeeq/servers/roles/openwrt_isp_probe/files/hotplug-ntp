@@ -1,0 +1,12 @@
+#!/bin/sh
+# Mark the clock as trusted for isp-probe once ntpd has synchronised
+# (the router has no RTC, so timestamps before that are wrong).
+case "$ACTION" in
+  step) ;;
+  stratum | periodic) [ "${stratum:-16}" -lt 16 ] 2>/dev/null || exit 0 ;;
+  *) exit 0 ;;
+esac
+[ -f /tmp/isp-probe/timesync ] && exit 0
+mkdir -p /tmp/isp-probe
+touch /tmp/isp-probe/timesync
+logger -t isp-probe "clock synchronised by ntpd (action=$ACTION stratum=${stratum:-?})"

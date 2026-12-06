@@ -1,0 +1,378 @@
+{
+  "title": "ISP probe",
+  "rows": [
+    {
+      "title": "Zgodność z umową (ostatnie 24h)",
+      "panels": [
+        {
+          "title": "Czas z prędkością ≥ zwykle dostępnej [% doby] - wymóg ≥ 80%",
+          "width": 6,
+          "expr": [
+            "100 - 100 * sum(sum_over_time(speedtest_below_usual_down[24h])) / sum(count_over_time(speedtest_ok[24h]))",
+            "100 - 100 * sum(sum_over_time(speedtest_below_usual_up[24h])) / sum(count_over_time(speedtest_ok[24h]))",
+            "80"
+          ],
+          "alias": [
+            "download",
+            "upload",
+            "wymóg"
+          ],
+          "showLegend": true,
+          "unit": "%",
+          "description": "Udział testów (co 5 min) z prędkością co najmniej zwykle dostępną (112,5 / 7,5 Mb/s) w ostatnich 24h. Cennik: zwykle dostępna przez 80% doby."
+        },
+        {
+          "title": "Testy poniżej minimum [ostatnie 24h] - wymóg: 0",
+          "width": 6,
+          "expr": [
+            "sum(sum_over_time(speedtest_below_min_down[24h]))",
+            "sum(sum_over_time(speedtest_below_min_up[24h]))"
+          ],
+          "alias": [
+            "download",
+            "upload"
+          ],
+          "showLegend": true,
+          "description": "Cennik: prędkość minimalna (75 / 5 Mb/s) w każdym momencie. Nieudane testy liczą się jako poniżej minimum."
+        },
+        {
+          "title": "Najwyższy download w ostatnich 24h [Mb/s] - wymóg: umowna raz na dobę",
+          "width": 6,
+          "expr": [
+            "max(max_over_time(speedtest_download_mbps[24h]))",
+            "interpolate(max(speedtest_contract_down_mbps))"
+          ],
+          "alias": [
+            "max download",
+            "umowa"
+          ],
+          "showLegend": true,
+          "unit": "Mb/s",
+          "description": "Cennik: prędkość maksymalna co najmniej raz na dobę."
+        },
+        {
+          "title": "Najwyższy upload w ostatnich 24h [Mb/s] - wymóg: umowny raz na dobę",
+          "width": 6,
+          "expr": [
+            "max(max_over_time(speedtest_upload_mbps[24h]))",
+            "interpolate(max(speedtest_contract_up_mbps))"
+          ],
+          "alias": [
+            "max upload",
+            "umowa"
+          ],
+          "showLegend": true,
+          "unit": "Mb/s"
+        }
+      ]
+    },
+    {
+      "title": "Speedtest (Ookla)",
+      "panels": [
+        {
+          "title": "Download [Mb/s]",
+          "width": 6,
+          "expr": [
+            "interpolate(max(speedtest_download_mbps))",
+            "interpolate(max(speedtest_contract_down_mbps))",
+            "interpolate(max(speedtest_usual_down_mbps))",
+            "interpolate(max(speedtest_min_down_mbps))"
+          ],
+          "alias": [
+            "download",
+            "umowa",
+            "zwykle dostępna",
+            "minimum"
+          ],
+          "showLegend": true,
+          "unit": "Mb/s",
+          "description": "Pełny test Ookla co 5 min. Nieudany test = 0 Mb/s."
+        },
+        {
+          "title": "Upload [Mb/s]",
+          "width": 6,
+          "expr": [
+            "interpolate(max(speedtest_upload_mbps))",
+            "interpolate(max(speedtest_contract_up_mbps))",
+            "interpolate(max(speedtest_usual_up_mbps))",
+            "interpolate(max(speedtest_min_up_mbps))"
+          ],
+          "alias": [
+            "upload",
+            "umowa",
+            "zwykle dostępna",
+            "minimum"
+          ],
+          "showLegend": true,
+          "unit": "Mb/s",
+          "description": "Nieudany test = 0 Mb/s."
+        },
+        {
+          "title": "Testy poniżej progów (ostatnie 24h)",
+          "width": 6,
+          "expr": [
+            "sum(sum_over_time(speedtest_below_usual[24h]))",
+            "sum(sum_over_time(speedtest_below_min[24h]))",
+            "sum(count_over_time(speedtest_ok[24h]))"
+          ],
+          "alias": [
+            "poniżej zwykle dostępnej",
+            "poniżej minimum",
+            "wszystkie testy"
+          ],
+          "showLegend": true,
+          "description": "Liczba testów, w których download lub upload był poniżej prędkości zwykle dostępnej / minimalnej (nieudane testy też się liczą)."
+        },
+        {
+          "title": "% testów poniżej progów (ostatnie 24h)",
+          "width": 6,
+          "expr": [
+            "100 * sum(sum_over_time(speedtest_below_usual[24h])) / sum(count_over_time(speedtest_ok[24h]))",
+            "100 * sum(sum_over_time(speedtest_below_min[24h])) / sum(count_over_time(speedtest_ok[24h]))"
+          ],
+          "alias": [
+            "% poniżej zwykle dostępnej",
+            "% poniżej minimum"
+          ],
+          "showLegend": true,
+          "unit": "%"
+        },
+        {
+          "title": "Opóźnienie w czasie testu [ms]",
+          "width": 6,
+          "expr": [
+            "interpolate(max(speedtest_ping_ms))",
+            "interpolate(max(speedtest_latency_down_ms))",
+            "interpolate(max(speedtest_latency_up_ms))",
+            "interpolate(max(speedtest_jitter_ms))"
+          ],
+          "alias": [
+            "ping",
+            "pod obciążeniem download",
+            "pod obciążeniem upload",
+            "jitter"
+          ],
+          "showLegend": true,
+          "unit": "ms",
+          "description": "Ping bez obciążenia oraz pod obciążeniem (bufferbloat)."
+        },
+        {
+          "title": "Ruch urządzeń LAN w czasie testu [Mb/s]",
+          "width": 6,
+          "expr": [
+            "interpolate(max(speedtest_lan_down_mbps))",
+            "interpolate(max(speedtest_lan_up_mbps))"
+          ],
+          "alias": [
+            "LAN pobieranie",
+            "LAN wysyłanie"
+          ],
+          "showLegend": true,
+          "unit": "Mb/s",
+          "description": "Średni ruch urządzeń podłączonych do AX3200 podczas każdego speedtestu - wysoki = wynik testu mógł być zaniżony przez domowników."
+        },
+        {
+          "title": "Nieudane speedtesty",
+          "width": 6,
+          "expr": [
+            "max(1 - min_over_time(speedtest_ok[6m]))"
+          ],
+          "alias": [
+            "błąd testu"
+          ],
+          "showLegend": true,
+          "description": "1 = test się nie udał (brak internetu / błąd serwera)."
+        }
+      ]
+    },
+    {
+      "title": "Łączność - ping co 1 s",
+      "panels": [
+        {
+          "title": "Sekundy bez internetu (na minutę)",
+          "width": 6,
+          "expr": [
+            "interpolate(max(connectivity_outage_s))",
+            "interpolate(max(connectivity_max_outage_streak_s))"
+          ],
+          "alias": [
+            "brak internetu",
+            "najdłuższa przerwa"
+          ],
+          "showLegend": true,
+          "unit": "s",
+          "description": "Ile sekund w danej minucie żaden z celów (1.1.1.1, 8.8.8.8, 9.9.9.9) nie odpowiedział."
+        },
+        {
+          "title": "Sekundy bez internetu (suma 24h)",
+          "width": 6,
+          "expr": [
+            "sum(sum_over_time(connectivity_outage_s[24h]))"
+          ],
+          "alias": [
+            "przerwy 24h"
+          ],
+          "showLegend": true,
+          "unit": "s",
+          "description": "Suma przerw z ostatnich 24 godzin."
+        },
+        {
+          "title": "Utrata pakietów [%]",
+          "width": 6,
+          "expr": [
+            "interpolate(max by (target) (ping_loss_pct))"
+          ],
+          "showLegend": true,
+          "unit": "%",
+          "description": "gateway = router operatora (problem lokalny), pozostałe = internet."
+        },
+        {
+          "title": "RTT średni [ms]",
+          "width": 6,
+          "expr": [
+            "interpolate(max by (target) (ping_rtt_avg_ms))"
+          ],
+          "showLegend": true,
+          "unit": "ms"
+        },
+        {
+          "title": "RTT maksymalny [ms]",
+          "width": 6,
+          "expr": [
+            "interpolate(max by (target) (ping_rtt_max_ms))"
+          ],
+          "showLegend": true,
+          "unit": "ms"
+        },
+        {
+          "title": "Jitter [ms]",
+          "width": 6,
+          "expr": [
+            "interpolate(max by (target) (ping_jitter_ms))"
+          ],
+          "showLegend": true,
+          "unit": "ms"
+        }
+      ]
+    },
+    {
+      "title": "HTTP / DNS",
+      "panels": [
+        {
+          "title": "Czas odpowiedzi HTTPS [ms]",
+          "width": 6,
+          "expr": [
+            "interpolate(max by (host) (http_total_ms))"
+          ],
+          "showLegend": true,
+          "unit": "ms"
+        },
+        {
+          "title": "Błędy HTTPS",
+          "width": 6,
+          "expr": [
+            "max by (host) (1 - min_over_time(http_ok[90s]))"
+          ],
+          "showLegend": true,
+          "description": "1 = strona nie odpowiedziała."
+        },
+        {
+          "title": "Czas DNS [ms]",
+          "width": 6,
+          "expr": [
+            "interpolate(max by (server) (dns_time_ms))"
+          ],
+          "showLegend": true,
+          "unit": "ms",
+          "description": "Zapytanie do DNS z WAN (router operatora), rozdzielczość 10 ms."
+        },
+        {
+          "title": "Błędy DNS",
+          "width": 6,
+          "expr": [
+            "max by (server) (1 - min_over_time(dns_ok[90s]))"
+          ],
+          "showLegend": true
+        }
+      ]
+    },
+    {
+      "title": "WAN / sonda",
+      "panels": [
+        {
+          "title": "Link WAN (1 = OK)",
+          "width": 6,
+          "expr": [
+            "min(min_over_time(wan_carrier[90s]))",
+            "min(min_over_time(wan_up[90s]))"
+          ],
+          "alias": [
+            "carrier",
+            "up"
+          ],
+          "showLegend": true,
+          "description": "carrier = kabel do routera operatora, up = adres z DHCP."
+        },
+        {
+          "title": "Pobieranie: urządzenia LAN vs sonda [Mb/s]",
+          "width": 6,
+          "expr": [
+            "sum(rate(lan_down_bytes[2m])) * 8 / 1e6",
+            "clamp_min(sum(rate(wan_rx_bytes[2m])) * 8 / 1e6 - sum(rate(lan_down_bytes[2m])) * 8 / 1e6, 0)"
+          ],
+          "alias": [
+            "urządzenia LAN",
+            "sonda (speedtest)"
+          ],
+          "showLegend": true,
+          "unit": "Mb/s",
+          "description": "Ruch z internetu do urządzeń podłączonych do AX3200 (LAN / Wi-Fi sondy) oraz ruch samej sondy (speedtesty, pomiary) - średnia z 2 min. Urządzenia podłączone bezpośrednio do routera operatora nie są tu widoczne."
+        },
+        {
+          "title": "Wysyłanie: urządzenia LAN vs sonda [Mb/s]",
+          "width": 6,
+          "expr": [
+            "sum(rate(lan_up_bytes[2m])) * 8 / 1e6",
+            "clamp_min(sum(rate(wan_tx_bytes[2m])) * 8 / 1e6 - sum(rate(lan_up_bytes[2m])) * 8 / 1e6, 0)"
+          ],
+          "alias": [
+            "urządzenia LAN",
+            "sonda (speedtest)"
+          ],
+          "showLegend": true,
+          "unit": "Mb/s"
+        },
+        {
+          "title": "Uptime routera [h]",
+          "width": 6,
+          "expr": [
+            "interpolate(max(probe_uptime_s)) / 3600",
+            "interpolate(max(wan_uptime_s)) / 3600"
+          ],
+          "alias": [
+            "router",
+            "WAN"
+          ],
+          "showLegend": true,
+          "unit": "h",
+          "description": "Spadek do zera = restart / zanik zasilania."
+        },
+        {
+          "title": "Zasoby sondy",
+          "width": 6,
+          "expr": [
+            "interpolate(max(probe_mem_available_kb)) / 1024",
+            "interpolate(max(probe_data_free_kb)) / 1024",
+            "interpolate(max(probe_temp_c))"
+          ],
+          "alias": [
+            "RAM wolny [MB]",
+            "flash wolny [MB]",
+            "temperatura [°C]"
+          ],
+          "showLegend": true
+        }
+      ]
+    }
+  ]
+}
