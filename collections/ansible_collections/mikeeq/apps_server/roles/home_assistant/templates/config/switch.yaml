@@ -5,3 +5,10 @@
 {% for i in home_assistant_config.climate %}
     - "{{ i.switch }}"
 {% endfor %}
+
+# Upstairs bedroom thermostat also heats the wardrobe while th_garderoba is out (2026-12-06)
+- platform: group
+  name: group_ogrzewanie_sypialnia_gora
+  entities:
+    - switch.sonoff_4chpror3_ogrzewanie_gora1_sypialnia
+    - switch.sonoff_4chpror3_ogrzewanie_gora1_garderoba

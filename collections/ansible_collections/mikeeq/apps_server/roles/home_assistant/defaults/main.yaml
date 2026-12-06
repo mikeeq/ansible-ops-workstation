@@ -177,13 +177,15 @@ home_assistant_config:
       switch: switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_julia
       sensor_type: "shelly_htg3"
       target_temp: 20.4
+    # Temporarily (since 2026-12-06, th_garderoba dead) also drives the wardrobe loop 4: group with gora1 garderoba
     - name: sypialnia_gora
-      switch: switch.sonoff_4chpror3_ogrzewanie_gora1_sypialnia
+      switch: switch.group_ogrzewanie_sypialnia_gora
       sensor_type: "shelly_htg3"
       target_temp: 20.2
-    - name: garderoba
-      switch: switch.sonoff_4chpror3_ogrzewanie_gora1_garderoba
-      target_temp: 20.4
+    # Restore (and sypialnia_gora back to gora1_sypialnia) once th_garderoba works again
+    # - name: garderoba
+    #   switch: switch.sonoff_4chpror3_ogrzewanie_gora1_garderoba
+    #   target_temp: 20.4
     # Upstairs corridor, loop 7 (gora2 korytarz); own sensor th_korytarz_gora since 2026-11-19 (heated with the
     # wardrobe before)
     - name: korytarz_gora
