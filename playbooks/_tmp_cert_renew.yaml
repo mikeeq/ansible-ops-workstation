@@ -1,0 +1,7 @@
+---
+- name: Renew cert on mikeeClevo
+  hosts: mikeeClevo
+  become: true
+  roles:
+    - mikeeq.apps_server.letsencrypt_coredns
+    - mikeeq.apps_server.nginx

@@ -91,6 +91,12 @@
           O: Digital Signature Trust Co.
   when: letsencrypt_coredns_le_challenge.changed
 
+# Lets consumers (e.g. nginx role) restart after a renewal on the same host
+- name: Mark certificate as renewed
+  ansible.builtin.set_fact:
+    letsencrypt_coredns_renewed: true
+  when: letsencrypt_coredns_le_challenge.changed
+
 - name: Generate cert pfx pkcs12
   community.crypto.openssl_pkcs12:
     action: export

@@ -53,6 +53,26 @@
 #     - mikeeq.apps.docker
 #     - mikeeq.apps_server.adguard_home
 
+# - name: Provision OpenVPN container on BPI-R4
+#   hosts: "{{ hosts_to_deploy | default('openwrt_bpir4garage') }}"
+#   become: true
+#   gather_facts: true
+#   pre_tasks:
+#     - name: Deploy SSH authorized keys
+#       ansible.builtin.include_role:
+#         name: mikeeq.servers.openwrt_setup
+#         tasks_from: ssh_keys.yaml
+
+#     # host route to the container through the macvlan shim (openwrt_setup_docker_macvlan_shim_routes)
+#     - name: Ensure macvlan shim routes
+#       ansible.builtin.include_role:
+#         name: mikeeq.servers.openwrt_setup
+#         tasks_from: docker_shim.yaml
+#       when: openwrt_setup_docker_macvlan_shim | default(true)
+#   roles:
+#     - mikeeq.apps_server.openvpn_docker
+
+
 - name: Prometheus
   hosts: mikeeClevo
   # hosts: localhost
@@ -81,10 +101,12 @@
   roles:
     - mikeeq.servers.network_static_dns
     - mikeeq.servers.return_routing
-    - mikeeq.apps.docker
-    - mikeeq.apps_server.coredns
+    # - mikeeq.apps.docker
+    # - mikeeq.apps_server.coredns
+    # DNS-01 challenge is written to CoreDNS on the BPI-R4
+    # (letsencrypt_coredns_host in group_vars/clevo.yaml)
     - mikeeq.apps_server.letsencrypt_coredns
-    - mikeeq.apps_server.adguard_home
+    # - mikeeq.apps_server.adguard_home
     - mikeeq.apps_server.prometheus
     - mikeeq.apps_server.frigate
     # - mikeeq.apps_server.ollama_docker
