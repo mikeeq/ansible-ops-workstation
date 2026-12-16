@@ -1,0 +1,10 @@
+---
+# Grafana on a PC/laptop showing data stored on the OpenWrt ISP probe
+# (VictoriaMetrics speaks the Prometheus API).
+isp_probe_grafana_install_path: "{{ lookup('env', 'HOME') }}/isp-probe-grafana"
+isp_probe_grafana_image: "grafana/grafana:11.6.16"
+isp_probe_grafana_port: 3001
+isp_probe_grafana_user: "admin"
+isp_probe_grafana_password: "admin"
+# Probe address as reachable from this machine (its WAN IP at parents', or LAN IP)
+isp_probe_grafana_vm_url: "http://192.168.231.1:8428"

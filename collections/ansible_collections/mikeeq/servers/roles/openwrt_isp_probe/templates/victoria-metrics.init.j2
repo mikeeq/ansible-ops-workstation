@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+# {{ ansible_managed }}
+
+START=95
+STOP=15
+USE_PROCD=1
+
+start_service() {
+	mkdir -p "{{ openwrt_isp_probe_data_dir }}/vmdata"
+	procd_open_instance
+	procd_set_param command /usr/bin/victoria-metrics \
+		-storageDataPath="{{ openwrt_isp_probe_data_dir }}/vmdata" \
+		-retentionPeriod="{{ openwrt_isp_probe_vm_retention }}" \
+		-httpListenAddr="{{ openwrt_isp_probe_vm_listen }}" \
+		-memory.allowedBytes="{{ openwrt_isp_probe_vm_memory }}" \
+		-inmemoryDataFlushInterval="{{ openwrt_isp_probe_vm_flush_interval }}" \
+		-storage.minFreeDiskSpaceBytes="{{ openwrt_isp_probe_vm_min_free_disk }}" \
+		-search.latencyOffset=0s \
+		-search.setLookbackToStep \
+		-search.maxUniqueTimeseries=10000 \
+		-search.maxConcurrentRequests=4 \
+		-search.disableCache \
+		-storage.cacheSizeStorageTSID=1MiB \
+		-storage.cacheSizeStorageMetricName=1MiB \
+		-storage.cacheSizeIndexDBTagFilters=1MiB \
+		-storage.cacheSizeIndexDBIndexBlocks=1MiB \
+		-storage.cacheSizeIndexDBDataBlocks=1MiB \
+		-selfScrapeInterval=0 \
+		-vmui.customDashboardsPath=/etc/isp-probe/dashboards \
+		-vmui.defaultTimezone="{{ openwrt_isp_probe_zonename }}" \
+		-loggerLevel=WARN
+	procd_set_param env GOMAXPROCS=2 GOGC=50 GOMEMLIMIT={{ openwrt_isp_probe_vm_gomemlimit }}
+	procd_set_param respawn 3600 10 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

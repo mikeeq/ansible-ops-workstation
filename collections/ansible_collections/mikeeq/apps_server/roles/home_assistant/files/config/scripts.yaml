@@ -71,6 +71,59 @@ brama_ustaw:
           - delay:
               milliseconds: 1500
 
+# Pedestrian passage through the entrance gate: pulse (open), wait a few seconds, pulse (stop). Full travel is 27 s,
+# so the default 6 s opens about 1 m (~22 %) – enough to walk through, too narrow for a car (cap 12 s, under half).
+# Runs only from a closed gate; the gate stays part-open (model: stopped) until closed from the gate tile, and the
+# "Brama Dwor Otwarta" alert reminds if it is left that way.
+brama_przejscie:
+  alias: Brama wjazdowa - przejście
+  icon: mdi:walk
+  mode: single
+  max_exceeded: silent
+  fields:
+    sekundy:
+      description: Czas otwierania przed zatrzymaniem (3–12 s)
+      default: 6
+      selector:
+        number:
+          min: 3
+          max: 12
+          step: 0.5
+          unit_of_measurement: s
+  variables:
+    przekaznik: switch.sonoff_4chpror3_dwor_4chpror3_switch_dwor_brama
+    pomocnik: input_text.brama_wjazdowa
+    czas: "{{ [[sekundy | default(6) | float(6), 3] | max, 12] | min }}"
+  sequence:
+    - condition: template
+      value_template: >-
+        {{ (states(pomocnik) | from_json(default={})).s | default('closed') == 'closed'
+           and is_state(przekaznik, 'off') }}
+    - action: switch.turn_on
+      target:
+        entity_id: "{{ przekaznik }}"
+    # Count from the moment the model saw the pulse; no pulse (relay offline) = no stop pulse either
+    - wait_template: "{{ (states(pomocnik) | from_json(default={})).s | default('') == 'opening' }}"
+      timeout: 3
+      continue_on_timeout: false
+    - delay:
+        seconds: "{{ czas }}"
+    - wait_template: "{{ is_state(przekaznik, 'off') }}"
+      timeout: 2
+    - action: switch.turn_on
+      target:
+        entity_id: "{{ przekaznik }}"
+    - wait_template: "{{ (states(pomocnik) | from_json(default={})).s | default('') == 'stopped' }}"
+      timeout: 3
+    - if:
+        - condition: template
+          value_template: "{{ not wait.completed }}"
+      then:
+        - action: notify.mobile_app_pixel_9_pro
+          data:
+            title: Brama wjazdowa
+            message: Przejście – impuls zatrzymania nie dotarł, brama może otwierać się do końca.
+
 # Gate camera references (automations/bramy.yaml, brama_obraz.py): save the current view as the "open"/"closed"
 # reference – only when you can see the gate is really in that state – or delete the references of a gate
 # (they are learnt again on the next clean full open/close from HA). Uses the camera's current day/night mode.

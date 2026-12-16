@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""isp-probe-complaint - build an ISP complaint (reklamacja) with evidence.
+
+Reads raw samples from the local VictoriaMetrics and the speedtest CSV files,
+judges every calendar day (local time) against the contracted speeds
+(maximum once a day, usually available for 80% of the day, minimum at any
+time) and internet outages, and writes a printable HTML document: a complaint
+letter laid out like the ISP form plus an evidence appendix.
+
+Usage: isp-probe-complaint [--month YYYY-MM | --previous-month |
+                            --from YYYY-MM-DD --to YYYY-MM-DD] [--out DIR]
+"""
+
+import argparse
+import bisect
+import csv
+import glob
+import gzip
+import html
+import json
+import os
+import shlex
+import statistics
+import time
+import urllib.parse
+import urllib.request
+from collections import defaultdict
+
+CONF = os.environ.get("ISP_PROBE_CONF", "/etc/isp-probe.conf")
+CUSTOMER_CONF = os.environ.get(
+    "ISP_PROBE_CUSTOMER_CONF", "/etc/isp-probe-customer.conf"
+)
+NIGHT_HOURS = range(1, 6)
+MISSING = "………………………… (uzupełnij)"
+
+
+def read_conf(path):
+    conf = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                parts = shlex.split(value, comments=True)
+                conf[key.strip()] = parts[0] if parts else ""
+    except FileNotFoundError:
+        pass
+    return conf
+
+
+def num(conf, key, default=0.0):
+    try:
+        return float(conf.get(key, default) or default)
+    except ValueError:
+        return default
+
+
+def day_start(y, m, d):
+    return int(time.mktime((y, m, d, 0, 0, 0, 0, 0, -1)))
+
+
+def ymd(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def hm(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def fmt(v, digits=1):
+    if v is None:
+        return "-"
+    return f"{v:.{digits}f}".replace(".", ",")
+
+
+def pln(v):
+    return f"{v:.2f} zł".replace(".", ",")
+
+
+def duration(seconds):
+    seconds = int(seconds)
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    if h:
+        return f"{h} h {m:02d} min"
+    if m:
+        return f"{m} min {s:02d} s"
+    return f"{s} s"
+
+
+def export(vm_url, match, start, end):
+    """Raw samples: list of (labels, [(ts, value)])"""
+    q = urllib.parse.urlencode({"match[]": match, "start": start, "end": end})
+    out = []
+    with urllib.request.urlopen(f"{vm_url}/api/v1/export?{q}", timeout=120) as r:
+        for line in r:
+            d = json.loads(line)
+            pts = [(t // 1000, v) for t, v in zip(d["timestamps"], d["values"])]
+            out.append((d["metric"], pts))
+    return out
+
+
+def load_tests(vm_url, start, end):
+    """One record per speedtest, merged from its fields by timestamp."""
+    tests = defaultdict(dict)
+    fields = (
+        "ok|download_mbps|upload_mbps|ping_ms|latency_down_ms|lan_down_mbps|lan_up_mbps"
+    )
+    for labels, pts in export(
+        vm_url, '{__name__=~"speedtest_(%s)"}' % fields, start, end
+    ):
+        field = labels["__name__"][len("speedtest_") :]
+        for ts, v in pts:
+            tests[ts][field] = v
+    return [dict(ts=ts, **f) for ts, f in sorted(tests.items()) if "ok" in f]
+
+
+def load_csv_tests(data_dir, start, end):
+    rows = []
+    for path in sorted(glob.glob(f"{data_dir}/speedtest/*.csv*")):
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, "rt", encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                try:
+                    ts = int(
+                        time.mktime(time.strptime(row["time"], "%Y-%m-%d %H:%M:%S"))
+                    )
+                except (KeyError, ValueError):
+                    continue
+                if start <= ts < end:
+                    row["ts"] = ts
+                    rows.append(row)
+    return rows
+
+
+def outage_episodes(conn, gw_loss):
+    """Merge consecutive minutes with outage seconds into episodes."""
+    episodes, cur = [], None
+    for ts, out in conn:
+        if out > 0:
+            if cur and ts - cur["end"] <= 90:
+                cur["end"] = ts
+                cur["seconds"] += out
+                cur["gw"].append(gw_loss.get(ts))
+            else:
+                cur = {
+                    "start": ts - 60,
+                    "end": ts,
+                    "seconds": out,
+                    "gw": [gw_loss.get(ts)],
+                }
+                episodes.append(cur)
+        else:
+            cur = None
+    for e in episodes:
+        known = [g for g in e["gw"] if g is not None]
+        e["gw_down"] = bool(known) and statistics.mean(known) >= 90
+    return episodes
+
+
+def data_gaps(conn, start, end):
+    """Periods without any measurement (probe off / power cut) longer than 5 min."""
+    gaps, prev = [], start
+    for ts, _ in conn:
+        if ts - prev > 300:
+            gaps.append((prev, ts))
+        prev = ts
+    if end - prev > 300 and prev < time.time() - 300:
+        gaps.append((prev, min(end, int(time.time()))))
+    return gaps
+
+
+def lan_cell(row):
+    try:
+        return f"{fmt(float(row['lan_down_mbps']))} / {fmt(float(row['lan_up_mbps']))} Mb/s"
+    except (KeyError, TypeError, ValueError):
+        return "-"
+
+
+def svg_days(days, thr, key_min, key_med, key_max, unit, title, width=900, height=260):
+    vals = [d[key_max] for d in days if d[key_max] is not None] + [thr["max"]]
+    top = max(vals) * 1.1 if vals else 1
+    left, plot_h = 50, height - 50
+    n = max(len(days), 1)
+    bw = (width - left - 10) / n
+    y = lambda v: 10 + plot_h - (v / top) * plot_h  # noqa: E731
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" class="chart" role="img"><title>{html.escape(title)}</title>'
+    ]
+    for frac in (0, 0.25, 0.5, 0.75, 1):
+        v = top * frac
+        parts.append(
+            f'<line x1="{left}" x2="{width - 10}" y1="{y(v):.1f}" y2="{y(v):.1f}" class="grid"/>'
+            f'<text x="{left - 4}" y="{y(v) + 4:.1f}" class="ax" text-anchor="end">{v:.0f}</text>'
+        )
+    for i, d in enumerate(days):
+        x = left + i * bw
+        if d[key_med] is not None:
+            cls = "bar bad" if d["bad"] else "bar"
+            parts.append(
+                f'<rect x="{x + bw * 0.15:.1f}" y="{y(d[key_med]):.1f}" width="{bw * 0.7:.1f}" '
+                f'height="{y(0) - y(d[key_med]):.1f}" class="{cls}"/>'
+            )
+            parts.append(
+                f'<line x1="{x + bw / 2:.1f}" x2="{x + bw / 2:.1f}" y1="{y(d[key_min]):.1f}" '
+                f'y2="{y(d[key_max]):.1f}" class="whisker"/>'
+            )
+        if n <= 31 or i % 7 == 0:
+            parts.append(
+                f'<text x="{x + bw / 2:.1f}" y="{height - 12}" class="ax" text-anchor="middle">{d["date"][8:]}</text>'
+            )
+    for name, cls in (("max", "thr-max"), ("usual", "thr-usual"), ("min", "thr-min")):
+        if thr[name]:
+            parts.append(
+                f'<line x1="{left}" x2="{width - 10}" y1="{y(thr[name]):.1f}" y2="{y(thr[name]):.1f}" class="{cls}"/>'
+            )
+    parts.append(
+        f'<text x="{left}" y="{height - 1}" class="ax">{unit}; słupek = mediana dnia, kreska = min-max, '
+        "linie: umowna / zwykle dostępna / minimalna</text></svg>"
+    )
+    return "".join(parts)
+
+
+def svg_bars(labels, values, title, unit, lines=(), width=900, height=220):
+    top = max(list(values) + [v for v, _ in lines] + [1]) * 1.1
+    left, plot_h = 50, height - 50
+    bw = (width - left - 10) / max(len(values), 1)
+    y = lambda v: 10 + plot_h - (v / top) * plot_h  # noqa: E731
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" class="chart" role="img"><title>{html.escape(title)}</title>'
+    ]
+    for frac in (0, 0.5, 1):
+        v = top * frac
+        parts.append(
+            f'<line x1="{left}" x2="{width - 10}" y1="{y(v):.1f}" y2="{y(v):.1f}" class="grid"/>'
+            f'<text x="{left - 4}" y="{y(v) + 4:.1f}" class="ax" text-anchor="end">{v:.0f}</text>'
+        )
+    for i, (lab, v) in enumerate(zip(labels, values)):
+        x = left + i * bw
+        parts.append(
+            f'<rect x="{x + bw * 0.15:.1f}" y="{y(v):.1f}" width="{bw * 0.7:.1f}" height="{y(0) - y(v):.1f}" class="bar"/>'
+            f'<text x="{x + bw / 2:.1f}" y="{height - 22}" class="ax" text-anchor="middle">{html.escape(str(lab))}</text>'
+        )
+    for v, cls in lines:
+        parts.append(
+            f'<line x1="{left}" x2="{width - 10}" y1="{y(v):.1f}" y2="{y(v):.1f}" class="{cls}"/>'
+        )
+    parts.append(
+        f'<text x="{left}" y="{height - 4}" class="ax">{html.escape(unit)}</text></svg>'
+    )
+    return "".join(parts)
+
+
+CSS = """
+body{font-family:Arial,Helvetica,sans-serif;font-size:11pt;color:#111;max-width:960px;margin:20px auto;padding:0 16px}
+h1{font-size:16pt;margin:0 0 4px}h2{font-size:13pt;border-bottom:1px solid #999;margin-top:22px}h3{font-size:11.5pt}
+table{border-collapse:collapse;width:100%;margin:6px 0 12px}td,th{border:1px solid #aaa;padding:3px 5px;font-size:9.5pt;vertical-align:top}
+th{background:#eee;text-align:left}.form td:first-child{width:32%;background:#f6f6f6;font-weight:bold}
+.miss{background:#fff3a8}.bad{color:#b00;font-weight:bold}.ok{color:#070}.small{font-size:9pt;color:#444}
+.box{border:1px solid #444;padding:8px 10px;margin:8px 0}.right{text-align:right}.pb{page-break-before:always}
+.chart{width:100%;height:auto;margin:6px 0}.chart .grid{stroke:#ddd}.chart .ax{font-size:10px;fill:#444}
+.chart .bar{fill:#4a7fc1}.chart .bar.bad{fill:#d9534f}.chart .whisker{stroke:#222;stroke-width:1}
+.chart .thr-max{stroke:#2a8f2a;stroke-dasharray:6 4}.chart .thr-usual{stroke:#e0a800;stroke-dasharray:6 4}
+.chart .thr-min{stroke:#c00;stroke-dasharray:3 3}
+@media print{body{margin:0;max-width:none}a{color:#000}}
+"""
+
+
+def build(args):
+    conf = read_conf(CONF)
+    cust = read_conf(CUSTOMER_CONF)
+    vm_url = args.vm_url or conf.get("VM_URL", "http://127.0.0.1:8428")
+    data_dir = args.data_dir or conf.get("DATA_DIR", "/root/isp-probe")
+    thr_down = {
+        "max": num(conf, "CONTRACT_DOWN_MBPS"),
+        "usual": num(conf, "USUAL_DOWN_MBPS"),
+        "min": num(conf, "MIN_DOWN_MBPS"),
+    }
+    thr_up = {
+        "max": num(conf, "CONTRACT_UP_MBPS"),
+        "usual": num(conf, "USUAL_UP_MBPS"),
+        "min": num(conf, "MIN_UP_MBPS"),
+    }
+    fee = num(cust, "MONTHLY_FEE_PLN")
+    outage_day_s = num(cust, "OUTAGE_DAY_MIN", 30) * 60
+    usual_share = 80.0
+    # a test is "busy" when LAN clients used >= 10% of the contracted download
+    lan_busy_mbps = max(thr_down["max"] * 0.1, 1.0)
+
+    # period
+    if args.date_from:
+        y, m, d = map(int, args.date_from.split("-"))
+        start = day_start(y, m, d)
+        y, m, d = map(int, args.date_to.split("-"))
+        end = day_start(y, m, d) + 36 * 3600
+        end = day_start(*map(int, ymd(end).split("-")))
+        label = f"{args.date_from}_{args.date_to}"
+    else:
+        if args.previous_month:
+            t = time.localtime()
+            y, m = (t.tm_year, t.tm_mon - 1) if t.tm_mon > 1 else (t.tm_year - 1, 12)
+        elif args.month:
+            y, m = map(int, args.month.split("-"))
+        else:
+            t = time.localtime()
+            y, m = t.tm_year, t.tm_mon
+        start = day_start(y, m, 1)
+        end = day_start(y + (m == 12), m % 12 + 1, 1)
+        label = f"{y:04d}-{m:02d}"
+    now = int(time.time())
+    data_end = min(end, now)
+
+    tests = load_tests(vm_url, start, data_end)
+    csv_tests = load_csv_tests(data_dir, start, data_end)
+    conn = sorted(
+        (ts, v)
+        for _, pts in export(vm_url, "connectivity_outage_s", start, data_end)
+        for ts, v in pts
+    )
+    gw_loss = {}
+    for _, pts in export(vm_url, 'ping_loss_pct{kind="gateway"}', start, data_end):
+        gw_loss.update(dict(pts))
+    episodes = outage_episodes(conn, gw_loss)
+    gaps = data_gaps(conn, start, data_end)
+
+    # A failed speedtest counts as 0 Mb/s only when the probe saw the internet
+    # down at that time; otherwise (e.g. Ookla server error) it is ignored.
+    down_ts = [ts for ts, v in conn if v > 0]
+    for x in tests:
+        if not x["ok"]:
+            i = bisect.bisect_left(down_ts, x["ts"] - 60)
+            x["outage"] = i < len(down_ts) and down_ts[i] <= x["ts"] + 180
+    ignored = [x for x in tests if not x["ok"] and not x["outage"]]
+    all_tests = tests
+    tests = [x for x in tests if x["ok"] or x["outage"]]
+
+    # per calendar day
+    tests_by_day, conn_by_day = defaultdict(list), defaultdict(list)
+    for x in tests:
+        tests_by_day[ymd(x["ts"])].append(x)
+    for ts, v in conn:
+        conn_by_day[ymd(ts)].append(v)
+    days = []
+    t = start
+    while t < data_end:
+        nxt = day_start(*map(int, ymd(t + 36 * 3600).split("-")))
+        dt = tests_by_day[ymd(t)]
+        dn = [x.get("download_mbps", 0) if x["ok"] else 0 for x in dt]
+        up = [x.get("upload_mbps", 0) if x["ok"] else 0 for x in dt]
+        minutes = conn_by_day[ymd(t)]
+        span = min(nxt, now) - t
+        rec = {
+            "date": ymd(t),
+            "tests": len(dt),
+            "failed": sum(1 for x in dt if not x["ok"]),
+            "ignored": sum(1 for x in ignored if ymd(x["ts"]) == ymd(t)),
+            "dn_min": min(dn) if dn else None,
+            "dn_med": statistics.median(dn) if dn else None,
+            "dn_max": max(dn) if dn else None,
+            "up_min": min(up) if up else None,
+            "up_med": statistics.median(up) if up else None,
+            "up_max": max(up) if up else None,
+            "dn_usual_pct": 100 * sum(v >= thr_down["usual"] for v in dn) / len(dn)
+            if dn
+            else None,
+            "up_usual_pct": 100 * sum(v >= thr_up["usual"] for v in up) / len(up)
+            if up
+            else None,
+            "dn_below_min": sum(v < thr_down["min"] for v in dn),
+            "up_below_min": sum(v < thr_up["min"] for v in up),
+            "outage_s": sum(minutes),
+            "coverage": min(100.0, 100 * len(minutes) * 60 / span) if span > 0 else 0,
+            "complete": nxt <= now,
+        }
+        rec["max_ok"] = (
+            bool(dn)
+            and rec["dn_max"] >= thr_down["max"]
+            and rec["up_max"] >= thr_up["max"]
+        )
+        rec["usual_ok"] = (
+            bool(dn)
+            and rec["dn_usual_pct"] >= usual_share
+            and rec["up_usual_pct"] >= usual_share
+        )
+        rec["min_ok"] = rec["dn_below_min"] == 0 and rec["up_below_min"] == 0
+        rec["outage_ok"] = rec["outage_s"] < outage_day_s
+        rec["enough"] = rec["coverage"] >= 50 and rec["tests"] >= 24
+        rec["bad"] = rec["enough"] and not (
+            rec["max_ok"] and rec["usual_ok"] and rec["min_ok"] and rec["outage_ok"]
+        )
+        days.append(rec)
+        t = nxt
+
+    judged = [d for d in days if d["enough"]]
+    bad_days = [d for d in judged if d["bad"]]
+    claim = len(bad_days) * fee / 30 if fee else 0
+    all_dn = [x.get("download_mbps", 0) if x["ok"] else 0 for x in tests]
+    all_up = [x.get("upload_mbps", 0) if x["ok"] else 0 for x in tests]
+    night_dn = [
+        v
+        for x, v in zip(tests, all_dn)
+        if time.localtime(x["ts"]).tm_hour in NIGHT_HOURS
+    ]
+    hours = defaultdict(list)
+    for x, v in zip(tests, all_dn):
+        hours[time.localtime(x["ts"]).tm_hour].append(v)
+    total_outage = sum(v for _, v in conn)
+    long_eps = [e for e in episodes if e["seconds"] >= 30]
+
+    def pct(vals, pred):
+        return 100 * sum(1 for v in vals if pred(v)) / len(vals) if vals else 0
+
+    s = {
+        "tests": len(tests),
+        "failed": sum(1 for x in tests if not x["ok"]),
+        "ignored": len(ignored),
+        "all": len(all_tests),
+        "dn_med": statistics.median(all_dn) if all_dn else None,
+        "up_med": statistics.median(all_up) if all_up else None,
+        "dn_usual_pct": pct(all_dn, lambda v: v >= thr_down["usual"]),
+        "up_usual_pct": pct(all_up, lambda v: v >= thr_up["usual"]),
+        "dn_below_min": pct(all_dn, lambda v: v < thr_down["min"]),
+        "up_below_min": pct(all_up, lambda v: v < thr_up["min"]),
+        "night_med": statistics.median(night_dn) if night_dn else None,
+        "night_usual_pct": pct(night_dn, lambda v: v >= thr_down["usual"]),
+        "lan_known": sum(1 for x in tests if "lan_down_mbps" in x),
+        "lan_busy": sum(1 for x in tests if x.get("lan_down_mbps", 0) >= lan_busy_mbps),
+    }
+
+    def c(key, default=MISSING):
+        v = cust.get(key, "")
+        return html.escape(v) if v else f'<span class="miss">{default}</span>'
+
+    period_txt = f"{ymd(start)} – {ymd(end - 1)}" + (
+        f" (dane do {hm(data_end)})" if data_end < end else ""
+    )
+    pkg = html.escape(cust.get("PACKAGE_NAME", "") or "pakiet internetowy")
+    isp = html.escape(cust.get("ISP_NAME", "") or "Dostawca usług")
+    reasons = []
+    n_usual = sum(1 for d in judged if not d["usual_ok"])
+    n_min = sum(1 for d in judged if not d["min_ok"])
+    n_max = sum(1 for d in judged if not d["max_ok"])
+    n_out = sum(1 for d in judged if not d["outage_ok"])
+    if n_usual:
+        reasons.append(
+            f"w {n_usual} dniach prędkość zwykle dostępna ({fmt(thr_down['usual'])} / {fmt(thr_up['usual'])} Mb/s) "
+            f"nie była dostępna przez wymagane 80% doby"
+        )
+    if n_min:
+        reasons.append(
+            f"w {n_min} dniach prędkość spadała poniżej prędkości minimalnej ({fmt(thr_down['min'])} / "
+            f"{fmt(thr_up['min'])} Mb/s), którą Dostawca zobowiązał się zapewniać w każdym momencie"
+        )
+    if n_max:
+        reasons.append(
+            f"w {n_max} dniach ani razu nie osiągnięto prędkości maksymalnej ({fmt(thr_down['max'])} / {fmt(thr_up['max'])} Mb/s)"
+        )
+    if n_out:
+        reasons.append(
+            f"w {n_out} dniach łączny czas braku dostępu do Internetu przekroczył {duration(outage_day_s)}"
+        )
+    reasons_html = (
+        "".join(f"<li>{r};</li>" for r in reasons)
+        or "<li>w reklamowanym okresie nie stwierdzono naruszeń parametrów (brak podstaw do reklamacji).</li>"
+    )
+
+    payout = cust.get("PAYOUT", "offset")
+    payout_txt = (
+        f"zwrot na rachunek bankowy nr {c('BANK_ACCOUNT')}"
+        if payout == "bank"
+        else "zaliczenie na poczet przyszłych należności"
+    )
+
+    o = []
+    o.append(
+        f"<!doctype html><html lang='pl'><head><meta charset='utf-8'><title>Reklamacja {html.escape(label)}</title>"
+        f"<style>{CSS}</style></head><body>"
+    )
+    o.append(
+        f"<p class='right'>{c('CUSTOMER_CITY', 'miejscowość')}, dnia {time.strftime('%d.%m.%Y')}</p>"
+    )
+    o.append(
+        f"<div class='box'><b>{isp}</b><br>{html.escape(cust.get('ISP_ADDRESS', ''))}<br>{html.escape(cust.get('ISP_EMAIL', ''))}</div>"
+    )
+    o.append(
+        "<h1>REKLAMACJA – nieprawidłowa jakość / brak usługi dostępu do Internetu</h1>"
+    )
+    o.append("<table class='form'>")
+    for k, v in (
+        ("Imię i nazwisko", c("CUSTOMER_NAME")),
+        ("Numer ewidencyjny", c("CUSTOMER_ID")),
+        ("Adres zamieszkania", c("CUSTOMER_ADDRESS")),
+        ("Adres świadczenia usług", c("SERVICE_ADDRESS")),
+        ("Numer telefonu", c("CUSTOMER_PHONE")),
+        ("Adres e-mail", c("CUSTOMER_EMAIL")),
+        ("Temat reklamacji", "Nieprawidłowa jakość / brak usług"),
+        ("Usługa, której dotyczy reklamacja", f"Internet – {pkg}"),
+        ("Reklamowany okres", period_txt),
+    ):
+        o.append(f"<tr><td>{k}</td><td>{v}</td></tr>")
+    o.append("</table>")
+    o.append("<h2>Przedmiot oraz uzasadnienie reklamacji</h2>")
+    o.append(
+        f"<p>W reklamowanym okresie usługa dostępu do Internetu ({pkg}) była świadczona nienależycie, "
+        f"niezgodnie z parametrami określonymi w Cenniku (prędkość maksymalna {fmt(thr_down['max'])} / {fmt(thr_up['max'])} Mb/s "
+        f"– co najmniej raz na dobę; zwykle dostępna {fmt(thr_down['usual'])} / {fmt(thr_up['usual'])} Mb/s – przez 80% doby; "
+        f"minimalna {fmt(thr_down['min'])} / {fmt(thr_up['min'])} Mb/s – w każdym momencie). "
+        f"Na podstawie ciągłych, automatycznych pomiarów (szczegóły w załączniku) stwierdzam, że:</p><ul>{reasons_html}</ul>"
+    )
+    o.append(
+        f"<p>Łącznie nieprawidłowości wystąpiły w <b>{len(bad_days)} z {len(judged)}</b> ocenionych dni. "
+        f"W całym okresie wykonano {s['all']} testów prędkości (co 5 minut); {s['failed']} nie powiodło się z powodu braku dostępu do Internetu "
+        f"(przyjęto 0 Mb/s), {s['ignored']} nieudanych z innych przyczyn pominięto; "
+        f"prędkość pobierania była co najmniej zwykle dostępna tylko w {fmt(s['dn_usual_pct'])}% testów, "
+        f"a poniżej minimalnej w {fmt(s['dn_below_min'])}% testów. Łączny czas braku dostępu do Internetu wyniósł "
+        f"{duration(total_outage)} ({len(long_eps)} przerw dłuższych niż 30 s). Mediana prędkości pobierania w nocy "
+        f"(01:00–06:00), gdy w domu nie korzysta się z Internetu, wyniosła {fmt(s['night_med'])} Mb/s.</p>"
+    )
+    if bad_days:
+        o.append(
+            "<p>Dni nienależytego wykonania usługi: "
+            + ", ".join(d["date"] for d in bad_days)
+            + ".</p>"
+        )
+    o.append(
+        "<p>Podstawa: Regulamin ogólny pkt 17 lit. a (odpowiedzialność za nienależyte wykonanie Umowy), "
+        "pkt 19 lit. a ppkt (2) (Kara umowna – 1/30 średniej opłaty miesięcznej za każdy dzień nienależytego wykonywania Usługi), "
+        "pkt 20 (reklamacja); Cennik – definicje prędkości maksymalnej, zwykle dostępnej i minimalnej.</p>"
+    )
+    o.append("<h2>Oczekiwania względem pozytywnie rozpatrzonej reklamacji</h2><ol>")
+    if bad_days:
+        fee_txt = pln(fee) if fee else MISSING
+        o.append(
+            f"<li>Wypłata Kary umownej za {len(bad_days)} dni nienależytego wykonania Usługi: {len(bad_days)} × 1/30 × "
+            f"{fee_txt} (średnia opłata miesięczna) = <b>{pln(claim) if fee else MISSING}</b>.</li>"
+        )
+    o.append(
+        "<li>Usunięcie przyczyn nieprawidłowości i zapewnienie parametrów zgodnych z Umową oraz pisemna informacja o podjętych działaniach.</li>"
+        "<li>Przeprowadzenie pomiaru prędkości metodą stosowaną przez Dostawcę (art. 4 ust. 4 rozporządzenia (UE) 2015/2120) "
+        "i przekazanie jego wyników.</li></ol>"
+    )
+    o.append(
+        f"<p>Kwota wynikająca z pozytywnie rozpatrzonej reklamacji: {payout_txt}.<br>"
+        f"Sposób przekazania odpowiedzi: drogą mailową na adres {c('CUSTOMER_EMAIL')}.</p>"
+    )
+    o.append(
+        "<p class='small'>Proszę o potwierdzenie złożenia reklamacji. Zgodnie z pkt 20 lit. f Regulaminu ogólnego brak odpowiedzi "
+        "w terminie 30 dni oznacza uwzględnienie reklamacji.</p>"
+    )
+    o.append(
+        "<p class='right' style='margin-top:40px'>……………………………………<br>czytelny podpis Abonenta</p>"
+    )
+
+    # ---- appendix
+    o.append("<h1 class='pb'>Załącznik – wyniki pomiarów</h1>")
+    o.append("<h2>Podsumowanie</h2><table>")
+    for k, v in (
+        ("Okres", period_txt),
+        (
+            "Testy prędkości (Ookla, co 5 min)",
+            f"{s['all']} (brak Internetu = 0 Mb/s: {s['failed']}, pominięte nieudane: {s['ignored']})",
+        ),
+        (
+            "Mediana pobierania / wysyłania",
+            f"{fmt(s['dn_med'])} / {fmt(s['up_med'])} Mb/s",
+        ),
+        (
+            "Testy ≥ zwykle dostępnej (pobieranie / wysyłanie)",
+            f"{fmt(s['dn_usual_pct'])}% / {fmt(s['up_usual_pct'])}% (wymóg: 80% doby)",
+        ),
+        (
+            "Testy < minimalnej (pobieranie / wysyłanie)",
+            f"{fmt(s['dn_below_min'])}% / {fmt(s['up_below_min'])}% (wymóg: 0%)",
+        ),
+        (
+            "Noc 01:00–06:00: mediana / testy ≥ zwykle dostępnej",
+            f"{fmt(s['night_med'])} Mb/s / {fmt(s['night_usual_pct'])}%",
+        ),
+        (
+            "Łączny czas braku Internetu",
+            f"{duration(total_outage)}; przerw > 30 s: {len(long_eps)}",
+        ),
+        (
+            "Testy przy ruchu domowników ≥ " + fmt(lan_busy_mbps) + " Mb/s",
+            f"{s['lan_busy']} z {s['lan_known']} testów z pomiarem ruchu LAN"
+            if s["lan_known"]
+            else "brak pomiaru ruchu LAN",
+        ),
+        ("Dni ocenione / z nieprawidłowościami", f"{len(judged)} / {len(bad_days)}"),
+    ):
+        o.append(f"<tr><th>{k}</th><td>{v}</td></tr>")
+    o.append("</table>")
+    o.append("<h2>Prędkość pobierania – dzień po dniu</h2>")
+    o.append(
+        svg_days(days, thr_down, "dn_min", "dn_med", "dn_max", "Mb/s", "Pobieranie")
+    )
+    o.append("<h2>Prędkość wysyłania – dzień po dniu</h2>")
+    o.append(svg_days(days, thr_up, "up_min", "up_med", "up_max", "Mb/s", "Wysyłanie"))
+    if hours:
+        o.append("<h2>Mediana prędkości pobierania wg godziny doby</h2>")
+        o.append(
+            svg_bars(
+                [f"{h:02d}" for h in range(24)],
+                [statistics.median(hours[h]) if hours[h] else 0 for h in range(24)],
+                "Godzina",
+                "Mb/s wg godziny; linie: zwykle dostępna / minimalna",
+                [(thr_down["usual"], "thr-usual"), (thr_down["min"], "thr-min")],
+            )
+        )
+    o.append("<h2>Brak dostępu do Internetu – minuty na dobę</h2>")
+    o.append(
+        svg_bars(
+            [d["date"][8:] for d in days],
+            [d["outage_s"] / 60 for d in days],
+            "Przerwy",
+            "minuty bez odpowiedzi z Internetu",
+        )
+    )
+
+    o.append(
+        "<h2>Ocena dni</h2><table><tr><th>Data</th><th>Testy (0 Mb/s / pominięte)</th><th>Pobieranie min / med / max</th>"
+        "<th>Wysyłanie min / med / max</th><th>≥ zwykle dost. ↓/↑</th><th>&lt; min ↓/↑</th><th>Brak Internetu</th>"
+        "<th>Pokrycie</th><th>Ocena</th></tr>"
+    )
+    for d in days:
+        if not d["enough"]:
+            verdict = "<span class='small'>za mało danych</span>"
+        else:
+            fails = [
+                n
+                for n, okk in (
+                    ("max", d["max_ok"]),
+                    ("zwykle", d["usual_ok"]),
+                    ("min", d["min_ok"]),
+                    ("przerwy", d["outage_ok"]),
+                )
+                if not okk
+            ]
+            verdict = (
+                f"<span class='bad'>NIEZGODNY ({', '.join(fails)})</span>"
+                if fails
+                else "<span class='ok'>OK</span>"
+            )
+        o.append(
+            f"<tr><td>{d['date']}{'' if d['complete'] else ' *'}</td><td>{d['tests']} ({d['failed']} / {d['ignored']})</td>"
+            f"<td>{fmt(d['dn_min'])} / {fmt(d['dn_med'])} / {fmt(d['dn_max'])}</td>"
+            f"<td>{fmt(d['up_min'])} / {fmt(d['up_med'])} / {fmt(d['up_max'])}</td>"
+            f"<td>{fmt(d['dn_usual_pct'], 0)}% / {fmt(d['up_usual_pct'], 0)}%</td><td>{d['dn_below_min']} / {d['up_below_min']}</td>"
+            f"<td>{duration(d['outage_s'])}</td><td>{fmt(d['coverage'], 0)}%</td><td>{verdict}</td></tr>"
+        )
+    o.append(
+        "</table><p class='small'>* dzień niepełny. Ocena: max – prędkość maksymalna nieosiągnięta ani razu; zwykle – zwykle dostępna "
+        "w mniej niż 80% testów; min – co najmniej jeden test poniżej minimalnej (test nieudany z powodu braku Internetu = 0 Mb/s); przerwy – brak Internetu "
+        f"dłużej niż {duration(outage_day_s)} na dobę. Dni z pokryciem pomiarami &lt; 50% nie są oceniane.</p>"
+    )
+
+    o.append("<h2>Przerwy w dostępie do Internetu (dłuższe niż 30 s)</h2>")
+    if long_eps:
+        o.append(
+            "<table><tr><th>Od (ok.)</th><th>Do</th><th>Czas bez odpowiedzi</th><th>Modem operatora (ONT)</th></tr>"
+        )
+        for e in long_eps[:300]:
+            ont = (
+                "niedostępny"
+                if e["gw_down"]
+                else "dostępny – brak łączności dalej w sieci operatora"
+            )
+            o.append(
+                f"<tr><td>{hm(e['start'])}</td><td>{hm(e['end'])}</td><td>{duration(e['seconds'])}</td><td>{ont}</td></tr>"
+            )
+        o.append("</table>")
+        if len(long_eps) > 300:
+            o.append(f"<p class='small'>Pokazano 300 z {len(long_eps)} przerw.</p>")
+    else:
+        o.append("<p>Brak przerw dłuższych niż 30 s.</p>")
+    if gaps:
+        o.append(
+            "<p class='small'>Okresy bez pomiarów (sonda wyłączona, np. brak zasilania) – nieuwzględnione w ocenie: "
+            + "; ".join(f"{hm(a)} – {hm(b)}" for a, b in gaps[:50])
+            + "</p>"
+        )
+
+    o.append("<h2>Najsłabsze wyniki testów (weryfikowalne na speedtest.net)</h2>")
+    ok_rows = [
+        r for r in csv_tests if r.get("status") == "ok" and r.get("download_mbps")
+    ]
+    worst = sorted(ok_rows, key=lambda r: float(r["download_mbps"]))[:25]
+    if worst:
+        o.append(
+            "<table><tr><th>Czas</th><th>Pobieranie</th><th>Wysyłanie</th><th>Ping</th><th>Ruch domowy ↓/↑</th><th>Serwer</th><th>Wynik</th></tr>"
+        )
+        for r in worst:
+            url = html.escape(r.get("result_url", ""))
+            o.append(
+                f"<tr><td>{html.escape(r['time'])}</td><td>{fmt(float(r['download_mbps']))} Mb/s</td>"
+                f"<td>{fmt(float(r['upload_mbps'] or 0))} Mb/s</td><td>{fmt(float(r['ping_ms'] or 0))} ms</td>"
+                f"<td>{lan_cell(r)}</td>"
+                f"<td>{html.escape(r.get('server', ''))}</td><td><a href='{url}'>{url.rsplit('/', 1)[-1][:13]}</a></td></tr>"
+            )
+        o.append("</table>")
+    failed_rows = [r for r in csv_tests if r.get("status") == "error"]
+    if failed_rows:
+        o.append(
+            f"<p class='small'>Nieudane testy ({len(failed_rows)}): "
+            + "; ".join(html.escape(r["time"]) for r in failed_rows[:100])
+            + ("…" if len(failed_rows) > 100 else "")
+            + "</p>"
+        )
+
+    o.append(
+        "<h2>Metodyka pomiaru</h2><ul class='small'>"
+        "<li>Sonda pomiarowa (router OpenWrt) podłączona przewodowo do portu LAN modemu operatora; pomiar nie korzysta z Wi-Fi.</li>"
+        "<li>Test prędkości Ookla Speedtest CLI co 5 minut (automatyczny wybór serwera); każdy wynik ma publiczny identyfikator na speedtest.net.</li>"
+        "<li>Ciągły ping co 1 s do modemu operatora oraz do 1.1.1.1, 8.8.8.8 i 9.9.9.9; sekunda bez odpowiedzi z żadnego "
+        "z publicznych adresów jest liczona jako brak dostępu do Internetu.</li>"
+        "<li>Czas synchronizowany przez NTP; dane zapisywane lokalnie na sondzie, czas lokalny (Europe/Warsaw).</li>"
+        "<li>Udział testów z danym wynikiem przyjęto jako udział czasu doby (testy rozłożone równomiernie co 5 minut).</li>"
+        "<li>W trakcie każdego testu mierzony jest ruch urządzeń podłączonych do sondy (liczniki zapory, kolumna „Ruch domowy”), "
+        "aby wykazać, że niski wynik nie wynikał z obciążenia łącza przez domowników; urządzenia podłączone bezpośrednio do modemu "
+        "operatora nie są w nim widoczne, dlatego osobno podano wyniki nocne (01:00–06:00).</li></ul>"
+    )
+    o.append(
+        f"<p class='small'>Wygenerowano {time.strftime('%Y-%m-%d %H:%M %Z')} przez isp-probe.</p></body></html>"
+    )
+
+    out_dir = args.out or f"{data_dir}/reports"
+    os.makedirs(out_dir, exist_ok=True)
+    path = f"{out_dir}/reklamacja-{label}.html"
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write("".join(o))
+    os.replace(path + ".tmp", path)
+    with open(f"{out_dir}/dni-{label}.csv", "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        keys = [
+            "date",
+            "tests",
+            "failed",
+            "dn_min",
+            "dn_med",
+            "dn_max",
+            "up_min",
+            "up_med",
+            "up_max",
+            "dn_usual_pct",
+            "up_usual_pct",
+            "dn_below_min",
+            "up_below_min",
+            "outage_s",
+            "coverage",
+            "max_ok",
+            "usual_ok",
+            "min_ok",
+            "outage_ok",
+            "enough",
+            "bad",
+            "complete",
+        ]
+        w.writerow(keys)
+        for d in days:
+            w.writerow(
+                [round(d[k], 2) if isinstance(d[k], float) else d[k] for k in keys]
+            )
+    prune_and_index(out_dir, args.keep)
+    return path, len(judged), len(bad_days), claim
+
+
+def prune_and_index(out_dir, keep):
+    reports = sorted(glob.glob(f"{out_dir}/reklamacja-*.html"), reverse=True)
+    for old in reports[keep:]:
+        os.remove(old)
+        csv_old = old.replace("reklamacja-", "dni-").replace(".html", ".csv")
+        if os.path.exists(csv_old):
+            os.remove(csv_old)
+    items = "".join(
+        f"<li><a href='{os.path.basename(p)}'>{os.path.basename(p)}</a> "
+        f"(<a href='{os.path.basename(p).replace('reklamacja-', 'dni-').replace('.html', '.csv')}'>CSV dni</a>)</li>"
+        for p in reports[:keep]
+    )
+    with open(f"{out_dir}/index.html", "w", encoding="utf-8") as f:
+        f.write(
+            f"<!doctype html><meta charset='utf-8'><title>isp-probe – reklamacje</title><h1>Raporty reklamacyjne</h1>"
+            f"<ul>{items}</ul><p>Bieżący miesiąc odświeżany codziennie, poprzedni generowany 1. dnia miesiąca.</p>"
+        )
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--month", help="YYYY-MM (default: current month)")
+    g.add_argument("--previous-month", action="store_true")
+    g.add_argument("--from", dest="date_from", help="YYYY-MM-DD (with --to)")
+    p.add_argument("--to", dest="date_to", help="YYYY-MM-DD, inclusive")
+    p.add_argument("--out", help="output dir (default: DATA_DIR/reports)")
+    p.add_argument("--keep", type=int, default=13, help="reports to keep")
+    p.add_argument("--vm-url", help=argparse.SUPPRESS)
+    p.add_argument("--data-dir", help=argparse.SUPPRESS)
+    args = p.parse_args()
+    if bool(args.date_from) != bool(args.date_to):
+        p.error("--from and --to go together")
+    path, judged, bad, claim = build(args)
+    print(
+        f"{path}: {judged} days judged, {bad} not compliant"
+        + (f", claim {claim:.2f} PLN" if claim else "")
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,31 @@
+# {{ ansible_managed }}
+# Sourced by /usr/bin/isp-probe (shell syntax). Changes restart the service.
+PROBE_NAME="{{ openwrt_isp_probe_name }}"
+DATA_DIR="{{ openwrt_isp_probe_data_dir }}"
+VM_URL="http://127.0.0.1:{{ openwrt_isp_probe_vm_listen.split(':') | last }}"
+
+PING_TARGETS="{{ openwrt_isp_probe_ping_targets | join(' ') }}"
+PING_GATEWAY={{ openwrt_isp_probe_ping_gateway | bool | ternary(1, 0) }}
+PING_ROUNDS={{ openwrt_isp_probe_ping_rounds }}
+LOSS_EVENT_PCT={{ openwrt_isp_probe_loss_event_pct }}
+
+CHECK_INTERVAL={{ openwrt_isp_probe_check_interval }}
+HTTP_URLS="{{ openwrt_isp_probe_http_urls | join(' ') }}"
+DNS_NAMES="{{ openwrt_isp_probe_dns_names | join(' ') }}"
+DNS_SERVERS="{{ openwrt_isp_probe_dns_servers | join(' ') }}"
+WAN_IFACE="{{ openwrt_isp_probe_wan_iface }}"
+
+SPEEDTEST_INTERVAL={{ openwrt_isp_probe_speedtest_interval }}
+SPEEDTEST_TIMEOUT={{ openwrt_isp_probe_speedtest_timeout }}
+SPEEDTEST_SERVER_ID="{{ openwrt_isp_probe_speedtest_server_id }}"
+CONTRACT_DOWN_MBPS={{ openwrt_isp_probe_contract_down_mbps }}
+CONTRACT_UP_MBPS={{ openwrt_isp_probe_contract_up_mbps }}
+USUAL_DOWN_MBPS={{ openwrt_isp_probe_usual_down_mbps }}
+USUAL_UP_MBPS={{ openwrt_isp_probe_usual_up_mbps }}
+MIN_DOWN_MBPS={{ openwrt_isp_probe_min_down_mbps }}
+MIN_UP_MBPS={{ openwrt_isp_probe_min_up_mbps }}
+
+EVENT_LOG_MAX_KB={{ openwrt_isp_probe_event_log_max_kb }}
+EVENT_LOG_KEEP={{ openwrt_isp_probe_event_log_keep }}
+CSV_KEEP_MONTHS={{ openwrt_isp_probe_csv_keep_months }}
+LOW_DISK_KB={{ openwrt_isp_probe_low_disk_kb }}

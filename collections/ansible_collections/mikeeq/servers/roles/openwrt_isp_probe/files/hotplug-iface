@@ -1,0 +1,18 @@
+#!/bin/sh
+# Log exact WAN up/down/renew times to the isp-probe event log.
+# shellcheck disable=SC1091
+. /etc/isp-probe.conf 2>/dev/null
+[ "$INTERFACE" = "${WAN_IFACE:-wan}" ] || exit 0
+[ -f /tmp/isp-probe/timesync ] || [ -f /var/state/dnsmasqsec ] || exit 0
+# isp-probe is stopped first on reboot/shutdown: ifdown then is not an ISP fault
+/etc/init.d/isp-probe running || exit 0
+# netifd may report the same event twice
+key="$ACTION $(date +%s)"
+[ "$(cat /tmp/isp-probe/last_wan_event 2>/dev/null)" = "$key" ] && exit 0
+echo "$key" >/tmp/isp-probe/last_wan_event
+case "$ACTION" in
+  ifup) /usr/bin/isp-probe event "WAN UP ($INTERFACE, device ${DEVICE:-?})" ;;
+  ifdown) /usr/bin/isp-probe event "WAN DOWN ($INTERFACE) - link to ISP router lost" ;;
+  ifupdate) [ "${IFUPDATE_ADDRESSES:-0}" = 1 ] && /usr/bin/isp-probe event "WAN ADDRESS CHANGED ($INTERFACE)" ;;
+esac
+exit 0

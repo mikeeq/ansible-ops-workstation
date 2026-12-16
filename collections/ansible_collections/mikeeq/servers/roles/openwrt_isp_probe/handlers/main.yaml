@@ -1,0 +1,18 @@
+---
+- name: Restart victoria-metrics
+  community.general.openwrt_init:
+    name: victoria-metrics
+    state: restarted
+
+- name: Restart isp-probe
+  community.general.openwrt_init:
+    name: isp-probe
+    state: restarted
+
+- name: Restart cron
+  community.general.openwrt_init:
+    name: cron
+    state: restarted
+
+- name: Reload fw4
+  ansible.builtin.command: /etc/init.d/firewall reload

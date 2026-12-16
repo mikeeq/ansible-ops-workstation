@@ -29,8 +29,10 @@ source $HOME/.zsh/macos.zsh
 {% endif %}
 source $HOME/.zsh/aliases.zsh
 source $HOME/.zsh/functions.zsh
+{% if item != 'root' %}
 [[ -n $WORK_PROFILE ]] && source $WORK_PROFILES_PATH/.zshrc
 # [[ ! -f $WORK_PROFILES_PATH/.zshrc ]] || source $WORK_PROFILES_PATH/.zshrc
+{% endif %}
 
 {% if ansible_facts['system'] == 'Darwin' %}
 source /opt/homebrew/etc/bash_completion.d/az

@@ -1,0 +1,17 @@
+services:
+  grafana:
+    image: {{ isp_probe_grafana_image }}
+    restart: unless-stopped
+    ports:
+      - "{{ isp_probe_grafana_port }}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./provisioning:/etc/grafana/provisioning:ro
+    environment:
+      - GF_SECURITY_ADMIN_USER={{ isp_probe_grafana_user }}
+      - GF_SECURITY_ADMIN_PASSWORD={{ isp_probe_grafana_password }}
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/isp-probe.json
+    mem_limit: 256m
+
+volumes:
+  grafana-data:

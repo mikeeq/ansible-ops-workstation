@@ -1,0 +1,18 @@
+---
+# ISP quality probe on an OpenWrt router (e.g. Xiaomi AX3200 at parents').
+# First run on a fresh router: -e ansible_host=192.168.1.1
+- name: Bootstrap OpenWRT to enable Ansible
+  hosts:
+    - isp_probe
+  become: true
+  gather_facts: false
+  roles:
+    - mikeeq.servers.openwrt_bootstrap_ansible
+
+- name: ISP probe (VictoriaMetrics + collector + Ookla speedtest)
+  hosts:
+    - isp_probe
+  become: true
+  gather_facts: true
+  roles:
+    - mikeeq.servers.openwrt_isp_probe

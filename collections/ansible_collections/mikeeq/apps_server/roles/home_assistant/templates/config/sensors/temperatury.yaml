@@ -26,6 +26,7 @@
     - sensor.shelly_htg3_sypialnia_gora_temperature
     - sensor.shelly_htg3_biuro_miki_temperature
     - sensor.th_garderoba_temperature
+    - sensor.th_korytarz_gora_temperature
     - sensor.th_lazienka_gora_temperature
     - sensor.th_pokoj_timi_temperature
 

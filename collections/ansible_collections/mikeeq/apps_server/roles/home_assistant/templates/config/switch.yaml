@@ -1,13 +1,19 @@
 ---
+{% set sypialnia_gora_members = ['switch.sonoff_4chpror3_ogrzewanie_gora1_sypialnia', 'switch.sonoff_4chpror3_ogrzewanie_gora1_garderoba'] %}
+# Upstairs bedroom thermostat also heats the wardrobe while th_garderoba is out (2026-12-06)
+- platform: group
+  name: group_ogrzewanie_sypialnia_gora
+  entities:
+{% for s in sypialnia_gora_members %}
+    - {{ s }}
+{% endfor %}
+
+# Actuator channels only, no nested groups: the pump logic must not depend on another group being set up
 - platform: group
   name: group_ogrzewanie_podlogowe
   entities:
 {% for i in home_assistant_config.climate %}
-    - "{{ i.switch }}"
+{% for s in (sypialnia_gora_members if i.switch == 'switch.group_ogrzewanie_sypialnia_gora' else [i.switch]) %}
+    - "{{ s }}"
 {% endfor %}
-
-- platform: group
-  name: group_ogrzewanie_pokoj_timi
-  entities:
-    - switch.sonoff_4chpror3_ogrzewanie_gora2_pokoj_timi
-    - switch.sonoff_4chpror3_ogrzewanie_gora2_korytarz
+{% endfor %}

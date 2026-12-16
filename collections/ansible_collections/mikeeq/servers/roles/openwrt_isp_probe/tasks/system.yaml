@@ -1,0 +1,23 @@
+---
+- name: Deploy UCI settings script
+  ansible.builtin.template:
+    src: isp-probe-uci.sh.j2
+    dest: /etc/isp-probe/uci.sh
+    mode: "0755"
+
+- name: Apply hostname, timezone and WAN firewall rules
+  ansible.builtin.command: sh /etc/isp-probe/uci.sh
+  register: openwrt_isp_probe_uci
+  changed_when: "'CHANGED_' in openwrt_isp_probe_uci.stdout"
+
+- name: Reload system settings
+  ansible.builtin.command: /etc/init.d/system reload
+  when: "'CHANGED_system' in openwrt_isp_probe_uci.stdout"
+
+- name: Reload firewall
+  ansible.builtin.command: /etc/init.d/firewall reload
+  when: "'CHANGED_firewall' in openwrt_isp_probe_uci.stdout"
+
+- name: Reload uhttpd
+  ansible.builtin.command: /etc/init.d/uhttpd reload
+  when: "'CHANGED_uhttpd' in openwrt_isp_probe_uci.stdout"

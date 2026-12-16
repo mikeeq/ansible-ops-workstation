@@ -1734,6 +1734,8 @@
   # Custom mise segment showing active tool versions
   function prompt_mise() {
     # Only show if mise is active and has tools
+    # Skip when mise is missing (e.g. root) to avoid the command-not-found install prompt
+    (( $+commands[mise] )) || return
     local mise_output
     mise_output=$(mise current 2>/dev/null) || return
     [[ -n "$mise_output" ]] && p10k segment -b 5 -f 0 -i '⚙' -t 'mise' && return

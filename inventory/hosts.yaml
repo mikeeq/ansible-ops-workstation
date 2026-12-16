@@ -13,6 +13,7 @@ all:
         routers:
           children:
             openwrt:
+            isp_probe:
         desktop:
           children:
             local:
@@ -94,3 +95,33 @@ orangepi:
     orangepi_parents:
       ansible_host: CHANGEME_ORANGE_PI_IP
       # ansible_user: orangepi
+
+# Xiaomi AX3200 (RB01) with OpenWrt used as an ISP quality probe at parents'
+# (WAN port -> LAN of the ISP router). Its LAN is 192.168.14.0/24 so it does
+# not clash with typical ISP router subnets (192.168.0/1.x).
+# Dashboard: http://<probe>:8428/vmui/ -> Dashboards
+isp_probe:
+  vars:
+    ansible_user: root
+  hosts:
+    openwrt_ax3200_parents:
+      ansible_host: 192.168.14.1
+      openwrt_isp_probe_name: parents
+      openwrt_isp_probe_hostname: AX3200Parents
+      # contract 150/10, usually available 112.5/7.5, minimum 75/5 Mb/s
+      openwrt_isp_probe_contract_down_mbps: 150
+      openwrt_isp_probe_contract_up_mbps: 10
+      openwrt_isp_probe_usual_down_mbps: 112.5
+      openwrt_isp_probe_usual_up_mbps: 7.5
+      openwrt_isp_probe_min_down_mbps: 75
+      openwrt_isp_probe_min_up_mbps: 5
+      # complaint letter; personal data (openwrt_isp_probe_customer) goes to
+      # ../ansible-ops-private/inventory (run with both inventories)
+      openwrt_isp_probe_complaint:
+        isp_name: "Chopin Telewizja Kablowa Sp. z o.o."
+        isp_address: "ul. Przemysłowa 3, 84-200 Wejherowo"
+        isp_email: "tkchopin@tkchopin.pl"
+        package_name: "Chopin Net 150"
+        monthly_fee_pln: 78.98
+        outage_day_min: 30
+        payout: "offset"

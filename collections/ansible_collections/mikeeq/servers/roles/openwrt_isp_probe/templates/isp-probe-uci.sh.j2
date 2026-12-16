@@ -1,0 +1,60 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Idempotent UCI settings for isp-probe. Prints CHANGED_<config> when committed.
+set -e
+
+apply() {
+	cfg=$1
+	before=$(uci export "$cfg" | md5sum)
+	uci -q batch || true
+	uci commit "$cfg"
+	[ "$before" = "$(uci export "$cfg" | md5sum)" ] || echo "CHANGED_$cfg"
+}
+
+apply system <<EOF
+set system.@system[0].hostname='{{ openwrt_isp_probe_hostname }}'
+set system.@system[0].zonename='{{ openwrt_isp_probe_zonename }}'
+set system.@system[0].timezone='{{ openwrt_isp_probe_timezone }}'
+EOF
+
+# reports-only web server (no LuCI / CGI)
+apply uhttpd <<EOF
+delete uhttpd.isp_probe
+set uhttpd.isp_probe=uhttpd
+add_list uhttpd.isp_probe.listen_http='0.0.0.0:{{ openwrt_isp_probe_reports_port }}'
+add_list uhttpd.isp_probe.listen_http='[::]:{{ openwrt_isp_probe_reports_port }}'
+set uhttpd.isp_probe.home='{{ openwrt_isp_probe_data_dir }}/reports'
+set uhttpd.isp_probe.index_page='index.html'
+set uhttpd.isp_probe.max_requests='3'
+set uhttpd.isp_probe.no_dirlists='1'
+EOF
+
+apply firewall <<EOF
+delete firewall.isp_probe_vmui
+{% if openwrt_isp_probe_wan_vmui %}
+set firewall.isp_probe_vmui=rule
+set firewall.isp_probe_vmui.name='Allow-ISP-Probe-vmui-WAN'
+set firewall.isp_probe_vmui.src='wan'
+set firewall.isp_probe_vmui.proto='tcp'
+set firewall.isp_probe_vmui.dest_port='{{ openwrt_isp_probe_vm_listen.split(':') | last }}'
+set firewall.isp_probe_vmui.target='ACCEPT'
+{% endif %}
+delete firewall.isp_probe_reports
+{% if openwrt_isp_probe_wan_reports %}
+set firewall.isp_probe_reports=rule
+set firewall.isp_probe_reports.name='Allow-ISP-Probe-reports-WAN'
+set firewall.isp_probe_reports.src='wan'
+set firewall.isp_probe_reports.proto='tcp'
+set firewall.isp_probe_reports.dest_port='{{ openwrt_isp_probe_reports_port }}'
+set firewall.isp_probe_reports.target='ACCEPT'
+{% endif %}
+delete firewall.isp_probe_ssh
+{% if openwrt_isp_probe_wan_ssh %}
+set firewall.isp_probe_ssh=rule
+set firewall.isp_probe_ssh.name='Allow-ISP-Probe-SSH-WAN'
+set firewall.isp_probe_ssh.src='wan'
+set firewall.isp_probe_ssh.proto='tcp'
+set firewall.isp_probe_ssh.dest_port='22'
+set firewall.isp_probe_ssh.target='ACCEPT'
+{% endif %}
+EOF

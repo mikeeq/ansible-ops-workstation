@@ -41,4 +41,6 @@
   ansible.builtin.command: docker-compose restart
   args:
     chdir: "{{ nginx_install_path }}"
-  when: nginx_cert_flag.changed or nginx_config_flag.changed
+  when: >-
+    nginx_cert_flag.changed or nginx_config_flag.changed
+    or (letsencrypt_coredns_renewed | default(false))

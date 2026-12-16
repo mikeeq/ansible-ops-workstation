@@ -4,6 +4,10 @@ home_assistant_install_path: "/opt/homeassistant"
 home_assistant_clean: false
 # home_assistant_clean: true
 
+# Fast redeploy of the HA config only (-e home_assistant_config_only=true): skips custom components/cards,
+# mosquitto, docker-compose pull/up and fact gathering. Reload/restart HA afterwards yourself.
+home_assistant_config_only: false
+
 # home_assistant_user: testuser
 # home_assistant_password: pass_tes1
 home_assistant_templates_path: templates
@@ -150,38 +154,67 @@ home_assistant_config:
       - entity_id: switch.sonoff_4chpror3_garaz_4chpror3_swiatlo_garaz_zew
       - entity_id: switch.sonoff_4chpror3_garaz_4chpror3_swiatlo_garaz_brama_dwor_btn
 
+  # target_temp: default setpoint, applied only by the dashboard "Nastawy domyślne" button (ogrzewanie_nastawy_domyslne)
   climate:
     # - name: garaz
+    # Hallway: all UFH supply/return pipes run through it, the entrance door leaks – 20 keeps it from going cold
     - name: przedpokoj
       switch: switch.sonoff_4chpror3_ogrzewanie_dol2_korytarz
+      target_temp: 20.0
     - name: lazienka_dol
       switch: switch.sonoff_4chpror3_ogrzewanie_dol1_lazienka
+      target_temp: 21.8
     - name: salon
       switch: switch.sonoff_4chpror3_ogrzewanie_dol1_salon
+      target_temp: 20.6
     - name: kuchnia
       switch: switch.sonoff_4chpror3_ogrzewanie_dol1_kuchnia
+      target_temp: 20.4
     - name: sypialnia_dol
       switch: switch.sonoff_4chpror3_ogrzewanie_dol1_sypialnia
+      target_temp: 20.2
     - name: pokoj_julia
       switch: switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_julia
       sensor_type: "shelly_htg3"
+      target_temp: 20.4
+    # Temporarily (since 2026-12-06, th_garderoba dead) also drives the wardrobe loop 4: group with gora1 garderoba
     - name: sypialnia_gora
-      switch: switch.sonoff_4chpror3_ogrzewanie_gora1_sypialnia
+      switch: switch.group_ogrzewanie_sypialnia_gora
       sensor_type: "shelly_htg3"
-    - name: garderoba
-      switch: switch.sonoff_4chpror3_ogrzewanie_gora1_garderoba
+      target_temp: 20.2
+    # Restore (and sypialnia_gora back to gora1_sypialnia) once th_garderoba works again
+    # - name: garderoba
+    #   switch: switch.sonoff_4chpror3_ogrzewanie_gora1_garderoba
+    #   target_temp: 20.4
+    # Upstairs corridor, loop 7 (gora2 korytarz); own sensor th_korytarz_gora since 2026-11-19 (heated with the
+    # wardrobe before)
+    - name: korytarz_gora
+      switch: switch.sonoff_4chpror3_ogrzewanie_gora2_korytarz
+      target_temp: 20.0
     - name: biuro_miki
       switch: switch.sonoff_4chpror3_ogrzewanie_gora1_pokoj_nad_garazem
       sensor_type: "shelly_htg3"
+      target_temp: 19.8
     - name: lazienka_gora
       switch: switch.sonoff_4chpror3_ogrzewanie_gora2_lazienka
+      target_temp: 21.6
+    # Loops 11 and 12 on one channel since the 2026-11-17 rewiring
     - name: pokoj_timi
-      switch: switch.group_ogrzewanie_pokoj_timi
+      switch: switch.sonoff_4chpror3_ogrzewanie_gora2_pokoj_timi
+      target_temp: 20.4
+    # Loop 1 on its own channel; no window / fast-heating alerts (window opened on purpose, servers heat it)
+    - name: serwerownia
+      switch: switch.sonoff_4chpror3_ogrzewanie_gora2_serwerownia
+      sensor_type: "shelly_htg3"
+      room_alerts: false
+      target_temp: 18.0
 
-    # - name: pokoj_timi
-    #   switch: switch.sonoff_4chpror3_ogrzewanie_gora2_pokoj_timi
-    # - name: serwerownia
-    #   switch: switch.sonoff_4chpror3_ogrzewanie_gora2_korytarz
+  # One setpoint for every zone: dashboard buttons (ogrzewanie_nastawy_*) and away mode (ogrzewanie_wyjazd)
+  climate_presets:
+    grzanie: 24.0
+    chlodzenie: 18.0
+    # About 2-2.5 K below the defaults: the screed reheats that in roughly one night (approx. 0.2-0.4 K/h)
+    wyjazd: 18.0
 
   mqtt:
     zigbee_coordinator_base_topic: "tasmota_10B490"

@@ -1,0 +1,5 @@
+# {{ ansible_managed }}
+# Read by /usr/bin/isp-probe-complaint (shell syntax)
+{% for key, value in (openwrt_isp_probe_complaint | combine(openwrt_isp_probe_customer)).items() %}
+{{ key | upper }}={{ value | string | quote }}
+{% endfor %}
