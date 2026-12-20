@@ -749,7 +749,7 @@ firefox -no-remote
 
 ```bash
 error: gpg failed to sign the data:
-[GNUPG:] BEGIN_SIGNING 
+[GNUPG:] BEGIN_SIGNING
 [GNUPG:] PINENTRY_LAUNCHED 63854 curses 1.3.3 /dev/ttys002 xterm-256color - 20620/501/4 501/20 0
 gpg: signing failed: Timeout
 [GNUPG:] FAILURE sign 838861

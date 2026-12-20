@@ -11,6 +11,43 @@
     mode: "0755"
   loop: "{{ nginx_certs | map(attribute='cn') }}"
 
+- name: Check certs already on host
+  ansible.builtin.stat:
+    path: "{{ nginx_certs_path }}/{{ item }}/cert.crt"
+  loop: "{{ nginx_certs | map(attribute='cn') }}"
+  register: nginx_host_cert_stat
+
+- name: Read certs already on host
+  ansible.builtin.slurp:
+    src: "{{ item.stat.path }}"
+  loop: "{{ nginx_host_cert_stat.results | selectattr('stat.exists') }}"
+  loop_control:
+    label: "{{ item.item }}"
+  register: nginx_host_cert_slurp
+
+- name: Reset certs to copy
+  ansible.builtin.set_fact:
+    nginx_certs_to_copy: []
+
+# The controller copy can be stale (e.g. Jenkins container) while the cert was
+# renewed on the host itself - never replace a cert with one expiring earlier
+- name: Select certs the controller has a newer copy of
+  ansible.builtin.set_fact:
+    nginx_certs_to_copy: "{{ nginx_certs_to_copy + ([item] if nginx_cert_copy_needed else []) }}"
+  loop: "{{ nginx_certs | map(attribute='cn') }}"
+  vars:
+    nginx_host_crt: >-
+      {{ nginx_host_cert_slurp.results | selectattr('item.item', 'equalto', item)
+      | map(attribute='content') | map('b64decode') | first | default('') }}
+    nginx_controller_crt: >-
+      {{ lookup('ansible.builtin.file', nginx_certs_path ~ '/' ~ item ~ '/cert.crt', errors='ignore')
+      | default('', true) }}
+    nginx_cert_copy_needed: >-
+      {{ nginx_host_crt | length == 0
+      or (nginx_controller_crt | length > 0
+      and (nginx_controller_crt | community.crypto.x509_certificate_info).not_after
+      > (nginx_host_crt | community.crypto.x509_certificate_info).not_after) }}
+
 - name: Copy certs
   ansible.builtin.copy:
     src: "{{ nginx_certs_path }}/{{ item.0 }}/{{ item.1 }}"
@@ -19,6 +56,6 @@
     group: root
     mode: "0644"
   with_nested:
-    - "{{ nginx_certs | map(attribute='cn') }}"
+    - "{{ nginx_certs_to_copy }}"
     - ["cert.key", "cert.crt", "cert.fullchain"]
   register: nginx_cert_flag

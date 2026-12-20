@@ -158,6 +158,9 @@
   become: true
   roles:
     - mikeeq.machines.clevo_p170sm
+    # Renews the wildcard cert on this host (DNS-01 TXT written to CoreDNS on
+    # the BPI-R4, letsencrypt_coredns_host) before nginx picks it up
+    - mikeeq.apps_server.letsencrypt_coredns
     - mikeeq.apps_server.nginx
     # - mikeeq.apps_server.home_assistant
     # - mikeeq.apps_server.frigate
